@@ -7,10 +7,8 @@ from typing import Sequence
 import os
 from enum import IntEnum
 import torch
-if not torch.xpu.is_available():
-    import KTransformersOps
 from safetensors import safe_open
-from ktransformers.ktransformers_ext.triton.fp8gemm import fp8_gemm, act_quant, weight_dequant
+from ktransformers.util.optional_extensions import load_triton_fp8_ops
 from ktransformers.util.custom_gguf import *
 from safetensors.torch import save_file
 from abc import ABC, abstractmethod
@@ -245,6 +243,7 @@ class SafeTensorLoader(ModelLoader):
         if key.endswith(".weight"):
             if key[:-7] + ".weight_scale_inv" in self.tensor_file_map:
                 weight_scale_inv = f.get_tensor(key[:-7] + ".weight_scale_inv").to(device)
+                _, _, weight_dequant = load_triton_fp8_ops("FP8 safetensor dequantization")
                 tensor = weight_dequant(tensor, weight_scale_inv)
         return tensor.to(device)
     

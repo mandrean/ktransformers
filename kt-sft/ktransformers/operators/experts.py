@@ -27,9 +27,6 @@ import re
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "ktransformers_ext", "build"))
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "ktransformers_ext", "build", "Release"))
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "ktransformers_ext", "build", "Debug"))
-import cpuinfer_ext
-from cpuinfer_ext.moe import MOEConfig, MOE
-from cpuinfer_ext.sft_moe import SFT_MOEConfig, SFT_MOE
 import ctypes
 from ktransformers.util.custom_loader import GGUFLoader
 from ktransformers.util.inference_state import InferenceState
@@ -41,11 +38,18 @@ from transformers.configuration_utils import PretrainedConfig
 from abc import ABC, abstractmethod
 from ktransformers.operators.linear import KLinearMarlin, KLinearTorch, KTransformersLinear
 import time
-from ktransformers.operators.cpuinfer import CPUInfer
 from ktransformers.util.grad_wrapper import maybe_no_grad
+from ktransformers.util.optional_extensions import require_cpuinfer_ext
 
 H_FIXED = 7168
 M_FIXED = 2048
+
+
+def _require_cpuinfer_runtime(feature: str):
+    cpuinfer_ext = require_cpuinfer_ext(feature)
+    from ktransformers.operators.cpuinfer import CPUInfer
+
+    return cpuinfer_ext, CPUInfer
 
 def deduplicate_and_sort(lst):
     return sorted(set(lst))
@@ -148,7 +152,7 @@ class KExpertsCPU(KExpertsBase):
     output_gpu_map:dict = {} # Manage output tensor buffer on different gpu
     #stream_map:dict = {} # Manage cuda stream on different gpu
     # @TODO add yaml
-    CPU_INFER = CPUInfer(Config().cpu_infer)
+    CPU_INFER = None
     def __init__(
         self,
         key: str,
@@ -169,6 +173,7 @@ class KExpertsCPU(KExpertsBase):
     def load(self, w: dict | nn.Parameter | tuple | None = None, device:str|None = None, warmup:bool = False):
         if device:
             assert device.lower() == "cpu", "KExpertsCPU can only be loaded on CPU, Parameter \"device\" can be cpu or None."
+        cpuinfer_ext, CPUInfer = _require_cpuinfer_runtime("CPUInfer experts")
         if w is None: w = self.load_weights()[self.key]
         self.gate = w["gate"]
         self.up = w["up"]
@@ -187,6 +192,8 @@ class KExpertsCPU(KExpertsBase):
         )
         # print(self.gate_qtype, self.up_qtype, self.down_qtype)
         n_routed_experts = self.n_routed_experts
+        if KExpertsCPU.CPU_INFER is None:
+            KExpertsCPU.CPU_INFER = CPUInfer(Config().cpu_infer)
         self.cpu_infer = KExpertsCPU.CPU_INFER
         # n_routed_experts = len(self.orig_module)
         model_dtype = torch.get_default_dtype()
@@ -195,7 +202,7 @@ class KExpertsCPU(KExpertsBase):
         else:
             hidden_type = 30 # bf16
         if self.backend == "llamafile":
-            moe_config = MOEConfig(
+            moe_config = cpuinfer_ext.moe.MOEConfig(
                 n_routed_experts,
                 self.config.num_experts_per_tok,
                 self.config.hidden_size,
@@ -211,13 +218,12 @@ class KExpertsCPU(KExpertsBase):
                 self.down_type,
                 hidden_type, # TODO: get from model.dtype
             )
-            self.moe = MOE(moe_config)
+            self.moe = cpuinfer_ext.moe.MOE(moe_config)
         elif self.backend == "AMXBF16":
-            from cpuinfer_ext.moe import AMX_MOEConfig, AMXBF16_MOE
             assert self.gate_type == GGMLQuantizationType.BF16
             assert self.up_type == GGMLQuantizationType.BF16
             assert self.down_type == GGMLQuantizationType.BF16
-            moe_config = AMX_MOEConfig(
+            moe_config = cpuinfer_ext.moe.AMX_MOEConfig(
                 n_routed_experts,
                 self.config.num_experts_per_tok,
                 self.config.hidden_size,
@@ -227,15 +233,14 @@ class KExpertsCPU(KExpertsBase):
                 up_ptr,
                 down_ptr,
             )
-            self.moe = AMXBF16_MOE(moe_config)
+            self.moe = cpuinfer_ext.moe.AMXBF16_MOE(moe_config)
             self.cpu_infer.submit(self.moe.load_weights())
             self.cpu_infer.sync()
         elif self.backend == "AMXInt8":
-            from cpuinfer_ext.moe import AMX_MOEConfig, AMXInt8_MOE
             assert self.gate_type == GGMLQuantizationType.BF16
             assert self.up_type == GGMLQuantizationType.BF16
             assert self.down_type == GGMLQuantizationType.BF16
-            moe_config = AMX_MOEConfig(
+            moe_config = cpuinfer_ext.moe.AMX_MOEConfig(
                 n_routed_experts,
                 self.config.num_experts_per_tok,
                 self.config.hidden_size,
@@ -245,7 +250,7 @@ class KExpertsCPU(KExpertsBase):
                 up_ptr,
                 down_ptr,
             )
-            self.moe = AMXInt8_MOE(moe_config)
+            self.moe = cpuinfer_ext.moe.AMXInt8_MOE(moe_config)
             self.cpu_infer.submit(self.moe.load_weights())
             self.cpu_infer.sync()
         # print(n_routed_experts, hidden_size, moe_intermediate_size)
@@ -417,7 +422,7 @@ class KSFTExpertsCPU(torch.autograd.Function):
     output_gpu_map:dict = {} # Manage output tensor buffer on different gpu
     #stream_map:dict = {} # Manage cuda stream on different gpu
     #gguf_loader:GGUFLoader = None
-    CPU_INFER = CPUInfer(Config().cpu_infer)
+    CPU_INFER = None
     def __init__(
         self,
         key: str,
@@ -452,6 +457,7 @@ class KSFTExpertsCPU(torch.autograd.Function):
     def load(self, w: dict | nn.Parameter | tuple | None = None, device:str|None = None, warmup:bool = False):
         if device:
             assert device.lower() == "cpu", "KSFTExpertsCPU can only be loaded on CPU, Parameter \"device\" can be cpu or None."
+        cpuinfer_ext, CPUInfer = _require_cpuinfer_runtime("CPUInfer SFT experts")
         if w is None: w = self.load_weights()[self.key]
         self.gate = w["gate"]
         self.up = w["up"]
@@ -471,6 +477,8 @@ class KSFTExpertsCPU(torch.autograd.Function):
         #print(self.gate_type, self.up_type, self.down_type)
         n_routed_experts = self.n_routed_experts
         # n_routed_experts = len(self.orig_module)
+        if KSFTExpertsCPU.CPU_INFER is None:
+            KSFTExpertsCPU.CPU_INFER = CPUInfer(Config().cpu_infer)
         self.cpu_infer = KSFTExpertsCPU.CPU_INFER
         
         model_dtype = torch.get_default_dtype()
@@ -480,7 +488,7 @@ class KSFTExpertsCPU(torch.autograd.Function):
             hidden_type = 30 # bf16
         if self.backend == "llamafile":
             # print("GO INTO LLAMAFILE!!")
-            moe_config = SFT_MOEConfig(
+            moe_config = cpuinfer_ext.sft_moe.SFT_MOEConfig(
                 n_routed_experts,
                 self.config.num_experts_per_tok,
                 self.config.hidden_size,
@@ -496,14 +504,13 @@ class KSFTExpertsCPU(torch.autograd.Function):
                 self.down_type,
                 hidden_type, # TODO: get from model.dtype
             )
-            self.moe = SFT_MOE(moe_config)
+            self.moe = cpuinfer_ext.sft_moe.SFT_MOE(moe_config)
         elif self.backend == "AMXBF16":
             print("GO INTO AMXBF16!!")
-            from cpuinfer_ext.sft_moe import SFT_AMX_MOEConfig, SFT_AMXBF16_MOE
             assert self.gate_type == GGMLQuantizationType.BF16
             assert self.up_type == GGMLQuantizationType.BF16
             assert self.down_type == GGMLQuantizationType.BF16
-            moe_config = SFT_AMX_MOEConfig(
+            moe_config = cpuinfer_ext.sft_moe.SFT_AMX_MOEConfig(
                 n_routed_experts,
                 self.config.num_experts_per_tok,
                 self.config.hidden_size,
@@ -513,16 +520,15 @@ class KSFTExpertsCPU(torch.autograd.Function):
                 up_ptr,
                 down_ptr,
             )
-            self.moe = SFT_AMXBF16_MOE(moe_config)
+            self.moe = cpuinfer_ext.sft_moe.SFT_AMXBF16_MOE(moe_config)
             self.cpu_infer.submit(self.moe.load_weights())
             self.cpu_infer.sync()
         elif self.backend == "AMXInt8":
             print("GO INTO AMXInt8!!")
-            from cpuinfer_ext.sft_moe import SFT_AMX_MOEConfig, SFT_AMXInt8_MOE
             assert self.gate_type == GGMLQuantizationType.BF16
             assert self.up_type == GGMLQuantizationType.BF16
             assert self.down_type == GGMLQuantizationType.BF16
-            moe_config = SFT_AMX_MOEConfig(
+            moe_config = cpuinfer_ext.sft_moe.SFT_AMX_MOEConfig(
                 n_routed_experts,
                 self.config.num_experts_per_tok,
                 self.config.hidden_size,
@@ -532,7 +538,7 @@ class KSFTExpertsCPU(torch.autograd.Function):
                 up_ptr,
                 down_ptr,
             )
-            self.moe = SFT_AMXInt8_MOE(moe_config)
+            self.moe = cpuinfer_ext.sft_moe.SFT_AMXInt8_MOE(moe_config)
             self.cpu_infer.submit(self.moe.load_weights())
             self.cpu_infer.sync()
 

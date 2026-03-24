@@ -51,6 +51,12 @@ def _load_pyproject_deps():
     return list(data.get("project", {}).get("dependencies", []) or [])
 
 KTRANSFORMERS_BUILD_XPU = torch.xpu.is_available()
+KTRANSFORMERS_BUILD_MPS = (
+    sys.platform == "darwin"
+    and platform.machine() == "arm64"
+    and getattr(getattr(torch, "backends", None), "mps", None) is not None
+    and torch.backends.mps.is_built()
+)
 
 # 检测 DEV_BACKEND 环境变量
 dev_backend = os.environ.get("DEV_BACKEND", "").lower()
@@ -198,6 +204,11 @@ class VersionInfo:
             return f'linux_{platform.uname().machine}'
         elif sys.platform == "win32":
             return "win_amd64"
+        elif sys.platform == "darwin":
+            mac_version = platform.mac_ver()[0].split(".")
+            major = mac_version[0] if mac_version and mac_version[0] else "11"
+            minor = mac_version[1] if len(mac_version) > 1 else "0"
+            return f"macosx_{major}_{minor}_{platform.uname().machine}"
         else:
             raise ValueError("Unsupported platform: {}".format(sys.platform))
 
@@ -239,6 +250,8 @@ class VersionInfo:
                 return 'avx2'
             raise ValueError(
                 "Unsupported cpu Instructions: {}".format(str(CPUFeature)))
+        elif sys.platform == "darwin":
+            return "native"
         else:
             raise ValueError("Unsupported platform: {}".format(sys.platform))
 
@@ -269,8 +282,10 @@ class VersionInfo:
             backend_version = f"rocm{self.get_rocm_bare_metal_version(ROCM_HOME)}"
         elif torch.xpu.is_available():
             backend_version = f"xpu"
+        elif KTRANSFORMERS_BUILD_MPS:
+            backend_version = "mps"
         else:
-            raise ValueError("Unsupported backend: CUDA_HOME MUSA_HOME ROCM_HOME all not set and XPU is not available.")
+            raise ValueError("Unsupported backend: CUDA_HOME MUSA_HOME ROCM_HOME are not set and neither XPU nor MPS is available.")
         package_version = f"{flash_version}+{backend_version}torch{torch_version}{cpu_instruct}"
         if full_version:
             return package_version
@@ -541,8 +556,10 @@ class CMakeBuild(BuildExtension):
             cmake_args += ["-DKTRANSFORMERS_USE_ROCM=ON"]
         elif KTRANSFORMERS_BUILD_XPU:
             cmake_args += ["-DKTRANSFORMERS_USE_XPU=ON", "-DKTRANSFORMERS_USE_CUDA=OFF"]
+        elif KTRANSFORMERS_BUILD_MPS:
+            cmake_args += ["-DKTRANSFORMERS_USE_CUDA=OFF"]
         else:
-            raise ValueError("Unsupported backend: CUDA_HOME, MUSA_HOME, and ROCM_HOME are not set and XPU is not available.")
+            raise ValueError("Unsupported backend: CUDA_HOME, MUSA_HOME, and ROCM_HOME are not set and neither XPU nor MPS is available.")
         
         cmake_args = get_cmake_abi_args(cmake_args)
         # log cmake_args
@@ -666,15 +683,18 @@ elif MUSA_HOME is not None:
             ]
         }
     )
-elif torch.xpu.is_available(): #XPUExtension is not available now.
+elif KTRANSFORMERS_BUILD_XPU or KTRANSFORMERS_BUILD_MPS: # XPUExtension is not available now.
     ops_module = None
 else:
-    raise ValueError("Unsupported backend: CUDA_HOME ROCM_HOME MUSA_HOME are not set and XPU is not available.")
+    raise ValueError("Unsupported backend: CUDA_HOME ROCM_HOME MUSA_HOME are not set and neither XPU nor MPS is available.")
 
-if not torch.xpu.is_available():
-    ext_modules = [
-        CMakeExtension("cpuinfer_ext", os.fspath(Path("").resolve() / "csrc" / "ktransformers_ext")),
-        ops_module,
+ext_modules = [
+    CMakeExtension("cpuinfer_ext", os.fspath(Path("").resolve() / "csrc" / "ktransformers_ext")),
+]
+
+if not (KTRANSFORMERS_BUILD_XPU or KTRANSFORMERS_BUILD_MPS):
+    ext_modules.append(ops_module)
+    ext_modules.append(
         CUDAExtension(
             'vLLMMarlin', [
                 'csrc/custom_marlin/binding.cpp',
@@ -686,16 +706,12 @@ if not torch.xpu.is_available():
                 'nvcc': ['-O3', '-Xcompiler', '-fPIC'],
             },
         )
-    ]
+    )
     if with_balance:
         print("using balance_serve")
         ext_modules.append(
             CMakeExtension("balance_serve", os.fspath(Path("").resolve()/ "csrc"/ "balance_serve"))
         )
-else:
-    ext_modules = [
-        CMakeExtension("cpuinfer_ext", os.fspath(Path("").resolve() / "csrc" / "ktransformers_ext")),
-    ]
 
 setup(
     name=VersionInfo.PACKAGE_NAME,

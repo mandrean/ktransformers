@@ -15,12 +15,9 @@ import ctypes
 import time
 import torch
 from torch import Tensor, nn
-if not torch.xpu.is_available():
-    import KTransformersOps
-    import vLLMMarlin
 from ktransformers.util.custom_loader import GGUFLoader, SafeTensorLoader
 from ktransformers.util.inference_state import InferenceState
-if not torch.xpu.is_available():
+try:
     from ktransformers.ktransformers_ext.operators.custom_marlin.quantize.utils.marlin_utils import (
         MarlinWorkspace,
         marlin_quantize,
@@ -29,20 +26,70 @@ if not torch.xpu.is_available():
         GPTQ_MARLIN_MAX_PARALLEL,
         vllm_marlin_quantize
     )
+    _MARLIN_UTILS_ERROR = None
+except Exception as exc:
+    MarlinWorkspace = None
+    marlin_quantize = None
+    GPTQ_MARLIN_MIN_THREAD_N = None
+    GPTQ_MARLIN_MIN_THREAD_K = None
+    GPTQ_MARLIN_MAX_PARALLEL = None
+    vllm_marlin_quantize = None
+    _MARLIN_UTILS_ERROR = exc
 from ktransformers.operators.base_operator import BaseInjectedModule
 from transformers.configuration_utils import PretrainedConfig
-from ktransformers.ktransformers_ext.triton.fp8gemm import fp8_gemm, act_quant, weight_dequant
 from ktransformers.util.globals import GLOBAL_CONFIG
 from abc import ABC, abstractmethod
 import sys, os
+from ktransformers.util.optional_extensions import (
+    get_ktransformers_ops,
+    get_vllm_marlin,
+    load_triton_fp8_ops,
+    require_cpuinfer_ext,
+    require_ktransformers_ops,
+    require_vllm_marlin,
+)
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "ktransformers_ext", "build"))
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "ktransformers_ext", "build", "Release"))
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "ktransformers_ext", "build", "Debug"))
-import cpuinfer_ext
-from ktransformers.operators.cpuinfer import CPUInfer
 from ktransformers.server.config.config import Config
 from typing import Dict, Tuple, Optional, Union
 import numpy as np
+
+KTransformersOps = get_ktransformers_ops()
+vLLMMarlin = get_vllm_marlin()
+
+
+def _require_ktransformers_ops_module(feature: str):
+    global KTransformersOps
+    if KTransformersOps is None:
+        KTransformersOps = require_ktransformers_ops(feature)
+    return KTransformersOps
+
+
+def _require_vllm_marlin_module(feature: str):
+    global vLLMMarlin
+    if vLLMMarlin is None:
+        vLLMMarlin = require_vllm_marlin(feature)
+    return vLLMMarlin
+
+
+def _require_marlin_utils(feature: str):
+    if _MARLIN_UTILS_ERROR is not None:
+        raise RuntimeError(
+            f"{feature} requires the Marlin CUDA helper stack, but it is unavailable "
+            "in this environment."
+        ) from _MARLIN_UTILS_ERROR
+
+
+def _require_cpuinfer_runtime(feature: str):
+    cpuinfer_ext = require_cpuinfer_ext(feature)
+    from ktransformers.operators.cpuinfer import CPUInfer
+
+    return cpuinfer_ext, CPUInfer
+
+
+def _require_triton_fp8_ops(feature: str):
+    return load_triton_fp8_ops(feature)
 
 #class KLinearBase(BaseInjectedModule, ABC):
 class KLinearBase(nn.Module, ABC):
@@ -394,6 +441,7 @@ class KLinearFP8(KLinearBase):
     def forward(self, x: torch.Tensor, bsz_tensor: torch.Tensor) -> torch.Tensor:
         x = x.to(self.device)
         orig_dtype = x.dtype        
+        fp8_gemm, act_quant, _ = _require_triton_fp8_ops("FP8 linear")
         x_quantized, scale_x = act_quant(x, self.block_size)
         y = fp8_gemm(x_quantized, scale_x, self.weight, self.weight_scale_inv)
         return y.to(dtype=orig_dtype)
@@ -440,6 +488,7 @@ class VLinearMarlin(KLinearBase):
         is_k_full=True,
         **kwargs,
     ):
+        _require_marlin_utils("vLLM Marlin linear")
         assert device.lower() != "cpu", "Marlin quantized linear only supports GPU device"
         super().__init__(key, gguf_loader, config, orig_module, device, **kwargs)
         self.num_bits = num_bits
@@ -460,6 +509,7 @@ class VLinearMarlin(KLinearBase):
         self.n = self.out_features
 
     def load(self, w: dict | nn.Parameter | tuple | None = None, device: str|None = None):
+        _require_marlin_utils("vLLM Marlin linear")
         if self.loaded: return
         if device is None: device = self.device
         assert device.lower() != "cpu", "Marlin quantized linear only supports GPU device"
@@ -523,7 +573,7 @@ class VLinearMarlin(KLinearBase):
         # padding x.shape[0] to avoid CUDA illegal memory access error
         x, orig_size_m = self._pad_input(x)
 
-        x = vLLMMarlin.gptq_marlin_gemm(
+        x = _require_vllm_marlin_module("vLLM Marlin linear").gptq_marlin_gemm(
             x,
             self.marlin_q_w,
             marlin_s,
@@ -596,6 +646,7 @@ class KLinearMarlin(KLinearBase):
         is_k_full=True,
         **kwargs,
     ):
+        _require_marlin_utils("Marlin linear")
         assert device.lower() != "cpu", "Marlin quantized linear only supports GPU device"
         super().__init__(key, gguf_loader, config, orig_module, device, **kwargs)
         self.num_bits = num_bits
@@ -616,6 +667,7 @@ class KLinearMarlin(KLinearBase):
         self.n = self.out_features
 
     def load(self, w: dict | nn.Parameter | tuple | None = None, device: str|None = None):
+        _require_marlin_utils("Marlin linear")
         if self.loaded: return
         if device is None: device = self.device
         assert device.lower() != "cpu", "Marlin quantized linear only supports GPU device"
@@ -673,7 +725,7 @@ class KLinearMarlin(KLinearBase):
             padding_input[:,:self.orin_in_features] = x
             x = padding_input
         marlin_s = self.marlin_s.to(x.dtype)
-        x = KTransformersOps.gptq_marlin_gemm(
+        x = _require_ktransformers_ops_module("Marlin linear").gptq_marlin_gemm(
             x,
             self.marlin_q_w,
             marlin_s,
@@ -720,6 +772,7 @@ class KLinearCPUInfer(KLinearBase):
         **kwargs,
     ):
         super().__init__(key, gguf_loader, config, orig_module, device, **kwargs)
+        _, CPUInfer = _require_cpuinfer_runtime("CPUInfer linear")
         if KLinearCPUInfer.CPU_INFER is None:
             KLinearCPUInfer.CPU_INFER = CPUInfer(Config().cpu_infer)
         self.has_bias = False
@@ -780,6 +833,7 @@ class KLinearCPUInfer(KLinearBase):
         weight_ptr = ctypes.addressof(
             ctypes.cast(self.weight.ctypes.data, ctypes.POINTER(ctypes.c_uint64)).contents
         )
+        cpuinfer_ext, _ = _require_cpuinfer_runtime("CPUInfer linear")
         config = cpuinfer_ext.linear.LinearConfig(self.in_features, self.out_features, self.stride, self.group_max_len, weight_ptr, self.weight_type, 30)
         self.linear = cpuinfer_ext.linear.Linear(config)
         
@@ -977,5 +1031,3 @@ class KTransformersLinear(BaseInjectedModule, KLinearBase):
             self.unload()
         else:
             raise ValueError("mode must be either InferenceState.GENERATE, InferenceState.PREFILL or InferenceState.UNLOAD")
-
-
