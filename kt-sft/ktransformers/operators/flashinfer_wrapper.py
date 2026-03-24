@@ -5,7 +5,12 @@ Version      : 0.2.3
 '''
 import torch
 import os
-from ktransformers.operators.triton_attention import decode_attention_fwd_grouped
+try:
+    from ktransformers.operators.triton_attention import decode_attention_fwd_grouped
+    _TRITON_ATTENTION_IMPORT_ERROR = None
+except Exception as exc:
+    decode_attention_fwd_grouped = None
+    _TRITON_ATTENTION_IMPORT_ERROR = exc
 
 flashinfer_enabled = False
 
@@ -466,6 +471,8 @@ if __name__ == "__main__":
             page_table = torch.arange(max_pages, dtype=torch.int32, device="cuda")
             ckv_with_pe = torch.cat([ckv, k_pe], dim=-1).contiguous().view(pages, page_size, 1, 576)
             ckv = ckv.view(pages, page_size, 1, 512)
+            if decode_attention_fwd_grouped is None:
+                raise RuntimeError("Triton attention kernels are unavailable in this environment.") from _TRITON_ATTENTION_IMPORT_ERROR
             decode_attention_fwd_grouped(q, ckv_with_pe, ckv, triton_ref,
                 page_table,
                 kv_len_arr, attn_logits,

@@ -147,7 +147,9 @@ class SafeTensorLoader(ModelLoader):
         Close all file handles.
         """
         for handle in self.file_handle_map.values():
-            handle.close()
+            close = getattr(handle, "close", None)
+            if callable(close):
+                close()
         self.file_handle_map.clear()
 
     @classmethod

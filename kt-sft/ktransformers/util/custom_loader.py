@@ -227,7 +227,9 @@ class SafeTensorLoader(ModelLoader):
     
     def close_all_handles(self):
         for handle in self.file_handle_map.values():
-            handle.close()
+            close = getattr(handle, "close", None)
+            if callable(close):
+                close()
         self.file_handle_map.clear()
 
     def load_dequantized_tensor(self, key:str, device: str="cpu"):

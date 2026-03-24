@@ -10,8 +10,8 @@
     kwargs:
       generate_device: "mps"
       prefill_device: "mps"
-      generate_op: "KLinearTorch"
-      prefill_op: "KLinearTorch"
+      generate_op: "KLinearApple"
+      prefill_op: "KLinearApple"
 - match:
     name: "^model\\.layers\\..*$"
     class: torch.nn.Linear
@@ -20,8 +20,8 @@
     kwargs:
       generate_device: "mps"
       prefill_device: "mps"
-      generate_op: "KLinearTorch"
-      prefill_op: "KLinearTorch"
+      generate_op: "KLinearApple"
+      prefill_op: "KLinearApple"
 - match:
     name: "^model.embed_tokens"
   replace:

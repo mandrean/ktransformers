@@ -15,6 +15,7 @@ import ctypes
 import time
 import torch
 from torch import Tensor, nn
+import torch.nn.functional as F
 from ktransformers.util.custom_loader import GGUFLoader, SafeTensorLoader
 from ktransformers.util.inference_state import InferenceState
 try:
@@ -248,6 +249,102 @@ class KLinearTorch(KLinearBase):
             self.weight = None
         if self.has_bias:
             self.bias = None
+
+
+class KLinearApple(KLinearBase):
+    def __init__(
+        self,
+        key: str,
+        gguf_loader: GGUFLoader,
+        config: PretrainedConfig,
+        orig_module: nn.Module = None,
+        device: str = "mps",
+        **kwargs,
+    ):
+        super().__init__(key, gguf_loader, config, orig_module, device, **kwargs)
+        self.has_bias = False
+        self.dtype = torch.float16
+        self.weight = None
+        self.bias = None
+
+    def load_weight(self, override_key: str | None = None, device: str | None = None):
+        if not isinstance(self.gguf_loader, SafeTensorLoader):
+            return super().load_weight(override_key=override_key, device=device)
+
+        if override_key is not None:
+            keys = override_key if isinstance(override_key, (list, tuple)) else [override_key]
+        else:
+            keys = [self.key]
+
+        target_device = device or self.device
+        for key in keys:
+            weight_key = key + ".weight"
+            bias_key = key + ".bias"
+            scale_key = key + ".weight_scale_inv"
+
+            if not self.gguf_loader.has_tensor(weight_key):
+                continue
+
+            if self.gguf_loader.has_tensor(scale_key):
+                tensor = self.gguf_loader.load_dequantized_tensor(weight_key, device=target_device)
+            else:
+                tensor = self.gguf_loader.load_tensor(weight_key, device=target_device)
+
+            if self.gguf_loader.has_tensor(bias_key):
+                bias = self.gguf_loader.load_tensor(bias_key, device=target_device)
+                return nn.Parameter(tensor), nn.Parameter(bias)
+
+            return nn.Parameter(tensor)
+
+        raise FileNotFoundError(f"Weight file not found for key {self.key}")
+
+    def forward(self, x: torch.Tensor, bsz_tensor: torch.Tensor = None, **kwargs) -> torch.Tensor:
+        orig_dtype = x.dtype
+        out_device = x.device
+
+        if (not x.requires_grad) and GLOBAL_CONFIG._config["mod"] == "sft":
+            x = x.requires_grad_(True)
+
+        x = x.to(device=self.device, dtype=self.dtype)
+        x_2d = x.reshape(-1, x.shape[-1])
+        y = F.linear(x_2d, self.weight, self.bias if self.has_bias else None)
+        y = y.reshape(*x.shape[:-1], self.out_features)
+        return y.to(dtype=orig_dtype, device=out_device)
+
+    def load(self, w: dict | nn.Parameter | tuple | None = None, device: str | None = None):
+        if self.loaded:
+            return
+        if device is None:
+            device = self.device
+        if not str(device).lower().startswith("mps"):
+            raise AssertionError("KLinearApple can only be loaded on MPS")
+        if w is None:
+            w = self.load_weight(device=device)
+
+        if isinstance(w, nn.Parameter):
+            try:
+                weight = w.to(dtype=self.dtype).view(self.out_features, self.in_features)
+            except Exception:
+                weight = w.to(dtype=self.dtype)
+            self.has_bias = False
+        elif isinstance(w, tuple):
+            try:
+                weight = w[0].to(dtype=self.dtype).view(self.out_features, self.in_features)
+            except Exception:
+                weight = w[0].to(dtype=self.dtype)
+            self.bias = w[1].to(device=device, dtype=self.dtype).contiguous()
+            self.has_bias = True
+        else:
+            raise ValueError("Invalid weight type")
+
+        self.weight = weight.to(device=device, dtype=self.dtype).contiguous()
+        self.loaded = True
+
+    def unload(self):
+        self.weight = None
+        self.bias = None
+        self.has_bias = False
+        self.loaded = False
 
 class KLinearQ8(KLinearBase):
     def __init__(
@@ -935,6 +1032,7 @@ class KLinearIPEXLLM(KLinearBase):
 LINEAR_MAP = {
     "KLinearMarlin": KLinearMarlin,
     "KLinearTorch": KLinearTorch,
+    "KLinearApple": KLinearApple,
     "KLinearCPUInfer": KLinearCPUInfer,
     "VLinearMarlin": VLinearMarlin,
     "KLinearFP8": KLinearFP8,

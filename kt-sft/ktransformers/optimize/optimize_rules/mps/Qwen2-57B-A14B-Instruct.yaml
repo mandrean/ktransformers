@@ -13,8 +13,8 @@
     kwargs:
       generate_device: "mps"
       prefill_device: "mps"
-      generate_op: "KLinearTorch"
-      prefill_op: "KLinearTorch"
+      generate_op: "KLinearApple"
+      prefill_op: "KLinearApple"
 - match:
     name: "^lm_head"
     class: torch.nn.Linear
@@ -23,8 +23,8 @@
     kwargs:
       generate_device: "mps"
       prefill_device: "mps"
-      generate_op: "KLinearTorch"
-      prefill_op: "KLinearTorch"
+      generate_op: "KLinearApple"
+      prefill_op: "KLinearApple"
 - match:
     name: "^model\\.layers\\..*\\.mlp$"
     class: ktransformers.models.modeling_qwen2_moe.Qwen2MoeSparseMoeBlock
@@ -39,9 +39,9 @@
     class: ktransformers.operators.experts.KTransformersExperts
     kwargs:
       prefill_device: "mps"
-      prefill_op: "KExpertsMPS"
+      prefill_op: "KExpertsApple"
       generate_device: "mps"
-      generate_op: "KExpertsMPS"
+      generate_op: "KExpertsApple"
       out_device: "mps"
   recursive: False
 - match:

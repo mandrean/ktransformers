@@ -1314,11 +1314,72 @@ class KExpertsMPS(KExpertsBase):
         return final_hidden_states.to(dtype=hidden_states_cpu.dtype, device=output_device)
 
 
+class KExpertsApple(KExpertsMPS):
+    def load(self, w: dict | nn.Parameter | tuple | None = None, device: str | None = None, warmup: bool = False):
+        super().load(w=w, device=device, warmup=warmup)
+        if self.gate is not None:
+            self.gate = nn.Parameter(self.gate.contiguous())
+            self.up = nn.Parameter(self.up.contiguous())
+            self.down = nn.Parameter(self.down.contiguous())
+
+    def forward(
+        self,
+        hidden_states_cpu: torch.Tensor,
+        selected_experts_cpu: torch.Tensor,
+        routing_weights_cpu: torch.Tensor,
+        bsz_tensor=None,
+        cuda_graph_idx=0,
+    ) -> torch.Tensor:
+        output_device = hidden_states_cpu.device if hidden_states_cpu.device.type == "mps" else self.out_device
+        hidden_states = hidden_states_cpu.to(self.device, dtype=self.dtype)
+        selected_experts = selected_experts_cpu.to(self.device)
+        routing_weights = routing_weights_cpu.to(self.device, dtype=self.dtype)
+
+        token_count, hidden_dim = hidden_states.shape
+        top_k = selected_experts.shape[1]
+        flat_experts = selected_experts.reshape(-1)
+        sorted_order = torch.argsort(flat_experts)
+        sorted_experts = flat_experts.index_select(0, sorted_order)
+        token_indices = torch.div(sorted_order, top_k, rounding_mode="floor")
+        sorted_hidden_states = hidden_states.index_select(0, token_indices)
+        tokens_per_expert = torch.bincount(flat_experts, minlength=self.expert_num)
+
+        expert_outputs = torch.empty(
+            (sorted_order.numel(), hidden_dim),
+            device=self.device,
+            dtype=self.dtype,
+        )
+
+        start_idx = 0
+        for expert_idx in range(self.expert_num):
+            token_count_for_expert = int(tokens_per_expert[expert_idx].item())
+            if token_count_for_expert == 0:
+                continue
+
+            end_idx = start_idx + token_count_for_expert
+            current_state = sorted_hidden_states[start_idx:end_idx]
+            gate_out = F.linear(current_state, self.gate[expert_idx, ...])
+            up_out = F.linear(current_state, self.up[expert_idx, ...])
+            hidden = self.act_fn(gate_out) * up_out
+            expert_outputs[start_idx:end_idx] = F.linear(hidden, self.down[expert_idx, ...])
+            start_idx = end_idx
+
+        unsorted_outputs = torch.empty_like(expert_outputs)
+        unsorted_outputs.index_copy_(0, sorted_order, expert_outputs)
+        final_hidden_states = (
+            unsorted_outputs.view(token_count, top_k, hidden_dim)
+            .mul_(routing_weights.unsqueeze(dim=-1))
+            .sum(dim=1)
+        )
+        return final_hidden_states.to(dtype=hidden_states_cpu.dtype, device=output_device)
+
+
 EXPERTS_MAP = {
     "KExpertsCPU": KExpertsCPU,
     "KSFTExpertsCPU": KSFTExpertsCPU,
     "KExpertsTorch": KExpertsTorch,
     "KExpertsMPS": KExpertsMPS,
+    "KExpertsApple": KExpertsApple,
     "KExpertsMarlin": KExpertsMarlin,
 }
 

@@ -87,6 +87,9 @@ _tlow = f"{_tver.major}.{_tver.minor}"
 _thigh = f"{_tver.major}.{_tver.minor + 1}"
 TORCH_RANGE = f"torch>={_tlow},<{_thigh}"
 install_requires_pinned = _strip_req(combined_deps, "torch") + [TORCH_RANGE]
+extras_require = {
+    "apple-mlx": ["mlx"],
+}
 
 with_balance = os.environ.get("USE_BALANCE_SERVE", "0") == "1"
 
@@ -717,6 +720,7 @@ setup(
     name=VersionInfo.PACKAGE_NAME,
     version=VersionInfo().get_package_version(),
     install_requires=install_requires_pinned,
+    extras_require=extras_require,
     cmdclass={"bdist_wheel":BuildWheelsCommand ,"build_ext": CMakeBuild},
     ext_modules=ext_modules
 )
