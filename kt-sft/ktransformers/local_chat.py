@@ -25,7 +25,6 @@ from transformers import (
 import json
 from pathlib import Path
 from tqdm import tqdm
-from torchviz import make_dot
 import fire
 from ktransformers.optimize.optimize import optimize_and_load_gguf
 from ktransformers.models.modeling_deepseek import DeepseekV2ForCausalLM
@@ -48,10 +47,8 @@ from ktransformers.util.utils import load_weights, prefill_and_generate, prefill
 from ktransformers.server.config.config import Config
 from ktransformers.operators.flashinfer_wrapper import flashinfer_enabled
 from ktransformers.util.vendors import device_manager, get_device, to_device, GPUVendor
-from ktransformers.sft.lora import inject_lora_layer, lora_and_load_adapter
 from ktransformers.util.custom_loader import GGUFLoader, SafeTensorLoader
 from ktransformers.util.globals import GLOBAL_CONFIG
-from ktransformers.sft.metrics import ComputeSimilarity
 from ktransformers.sft.monkey_patch_torch_module import install_patch, restore_patch
 
 os.environ['CUDA_VISIBLE_DEVICES'] = '1'
@@ -158,6 +155,8 @@ def local_chat(
     model.train()
 
     if is_sft == True:
+        from ktransformers.sft.lora import lora_and_load_adapter
+
         if use_adapter == True or is_test_data == True:
             raise AttributeError("We do not support to run sft and inference at the same time.")
         GLOBAL_CONFIG._config["mod"] = "sft"
@@ -166,6 +165,8 @@ def local_chat(
         lora_and_load_adapter(model, tokenizer, sft_data_path, save_adapter_path)
 
     if use_adapter == True:
+        from ktransformers.sft.lora import inject_lora_layer
+
         GLOBAL_CONFIG._config["mod"] = "sft"
         if is_sft == True:
             raise AttributeError("We do not support more than one adapter up to now...")
@@ -247,6 +248,8 @@ def local_chat(
         model.model.embed_tokens.to("cpu")
         
     if is_test_data:
+        from ktransformers.sft.metrics import ComputeSimilarity
+
         data_path = Path(test_data_path)
         with data_path.open("r", encoding="utf-8") as f:
             dataset = json.load(f)

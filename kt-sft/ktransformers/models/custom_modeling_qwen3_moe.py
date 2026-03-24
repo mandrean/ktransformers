@@ -18,6 +18,7 @@ from ktransformers.server.balance_serve.inference.forward_batch import ForwardBa
 from ktransformers.models.custom_cache import KGQACache
 from ktransformers.models.modeling_qwen3_moe import Qwen3MoeModel, Qwen3MoePreTrainedModel
 from ktransformers.models.configuration_qwen3_moe import Qwen3MoeConfig
+from ktransformers.util.embedding_runtime import embed_model_input_ids
 try:
     from ktransformers.operators.flashinfer_batch_prefill_wrapper import flashInferAttn
 except ImportError:
@@ -59,10 +60,11 @@ class KQwen3MoeForCausalLM(Qwen3MoePreTrainedModel):
         target_dtype = torch.float16 if str(device).split(":", 1)[0] == "mps" else torch.bfloat16
         for i in range(batch.batch_size):
             tokens = batch.minibatch.tokens.contiguous()
-            feature = (
-                self.model.embed_tokens(tokens.to(torch.device('cpu')))
-                .to(target_dtype)
-                .to(device=device)
+            feature = embed_model_input_ids(
+                self,
+                tokens,
+                output_device=device,
+                output_dtype=target_dtype,
             )
             features.append(feature)
 

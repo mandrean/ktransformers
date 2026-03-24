@@ -35,6 +35,7 @@ from ktransformers.util.runtime import (
     set_runtime_device,
     synchronize_runtime_device,
 )
+from ktransformers.util.embedding_runtime import embed_model_input_ids
 from ktransformers.util.textstream import TextStreamer
 from ktransformers.util.globals import GLOBAL_CONFIG
 if not torch.xpu.is_available():
@@ -363,7 +364,9 @@ def prefill_and_generate(model, tokenizer, inputs, max_new_tokens=10000, use_cud
             logits = cuda_graph_runner(cur_token, position_ids, cache_position)
         else:
             set_runtime_device(torch_device)
-            inputs_embeds = model.model.embed_tokens(cur_token.to("cpu")).to(torch_device)
+            inputs_embeds = embed_model_input_ids(
+                model, cur_token, output_device=torch_device
+            )
             logits=model(inputs_embeds=inputs_embeds,
                         position_ids=position_ids,
                         cache_position=cache_position,
@@ -383,11 +386,10 @@ def prefill_and_generate(model, tokenizer, inputs, max_new_tokens=10000, use_cud
     
     # TODO: use CUDA Graph for chunk prefill, may get small improvement
     def chunk_prefill(inputs, cache_position, past_key_values):
-        if mode == "long_context":
-            inputs_embeds = model.model.embed_tokens(inputs.to("cpu"))
-        else:
-            print(f"torch_device:{torch_device}")
-            inputs_embeds = model.model.embed_tokens(inputs.to("cpu")).to(torch_device)
+        output_device = None if mode == "long_context" else torch_device
+        inputs_embeds = embed_model_input_ids(
+            model, inputs, output_device=output_device
+        )
         if use_flashinfer_mla:
             MLAWrapperSingleton.update_buffer(past_key_values.max_pages)
             MLAWrapperSingleton.need_plan_all()
@@ -540,7 +542,9 @@ def prefill_and_generate_capture(
             logits = cuda_graph_runner(cur_token, position_ids, cache_position)
         else:
             set_runtime_device(torch_device)
-            inputs_embeds = model.model.embed_tokens(cur_token.to("cpu")).to(torch_device)
+            inputs_embeds = embed_model_input_ids(
+                model, cur_token, output_device=torch_device
+            )
             logits=model(inputs_embeds=inputs_embeds,
                         position_ids=position_ids,
                         cache_position=cache_position,
@@ -560,10 +564,10 @@ def prefill_and_generate_capture(
     
     # TODO: use CUDA Graph for chunk prefill, may get small improvement
     def chunk_prefill(inputs, cache_position, past_key_values):
-        if mode == "long_context":
-            inputs_embeds = model.model.embed_tokens(inputs.to("cpu"))
-        else:
-            inputs_embeds = model.model.embed_tokens(inputs.to("cpu")).to(torch_device)
+        output_device = None if mode == "long_context" else torch_device
+        inputs_embeds = embed_model_input_ids(
+            model, inputs, output_device=output_device
+        )
         if use_flashinfer_mla:
             MLAWrapperSingleton.update_buffer(past_key_values.max_pages)
             MLAWrapperSingleton.need_plan_all()

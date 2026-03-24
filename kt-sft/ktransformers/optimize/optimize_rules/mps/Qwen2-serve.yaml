@@ -69,8 +69,8 @@
   replace:
     class: "default"
     kwargs:
-      generate_device: "cpu"
-      prefill_device: "cpu"
+      generate_device: "mps"
+      prefill_device: "mps"
 
 - match:
     class: ktransformers.models.modeling_qwen2_moe.Qwen2MoeRMSNorm

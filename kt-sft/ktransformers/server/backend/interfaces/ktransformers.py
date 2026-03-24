@@ -26,6 +26,7 @@ from ktransformers.util.runtime import (
     synchronize_runtime_device,
 )
 from ktransformers.util.utils import get_device
+from ktransformers.util.embedding_runtime import embed_model_input_ids
 from typing import Optional
 from ktransformers.operators.flashinfer_wrapper import flashinfer_enabled, MLAWrapperSingleton
 from ktransformers.server.schemas.endpoints.chat import RawUsage
@@ -219,11 +220,10 @@ class KTransformersInterface(TransformersInterface):
         cache_position = torch.arange(former_seq_length, self.seq_length, device=device)
         self.generated_ids[:, cache_position] = input_ids.to(self.args.device).to(torch.int)
 
-        if not (type(self) is TransformersInterface):
-            input_ids = input_ids.to("cpu")
-        
         def chunk_prefill(input_ids, cache_position):
-            inputs_embeds = self.model.model.embed_tokens(input_ids).to(device)
+            inputs_embeds = embed_model_input_ids(
+                self.model, input_ids, output_device=device
+            )
             set_runtime_device(device)
             if flashinfer_enabled and device.startswith("cuda"):
                 MLAWrapperSingleton.need_plan_all()

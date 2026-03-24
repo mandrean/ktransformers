@@ -18,6 +18,7 @@ from ktransformers.server.balance_serve.inference.forward_batch import ForwardBa
 from ktransformers.models.custom_cache import KDeepSeekV3Cache
 from ktransformers.models.modeling_deepseek_v3 import DeepseekV3Model,  DeepseekV3PreTrainedModel
 from ktransformers.models.configuration_deepseek_v3 import DeepseekV3Config
+from ktransformers.util.embedding_runtime import embed_model_input_ids
 
 
 torch.set_grad_enabled(False)
@@ -69,10 +70,11 @@ class KDeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         target_dtype = torch.float16 if str(device).split(":", 1)[0] == "mps" else torch.bfloat16
         for i in range(batch.batch_size):
             tokens = batch.minibatch.tokens.contiguous()
-            feature = (
-                self.model.embed_tokens(tokens.to(torch.device('cpu')))
-                .to(target_dtype)
-                .to(device=device)
+            feature = embed_model_input_ids(
+                self,
+                tokens,
+                output_device=device,
+                output_dtype=target_dtype,
             )
             features.append(feature)
 
