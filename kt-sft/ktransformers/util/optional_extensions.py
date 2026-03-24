@@ -69,7 +69,22 @@ def require_vllm_marlin(feature: str, backend: str | None = None):
     return require_optional_module("vLLMMarlin", feature, backend)
 
 
+def get_triton_fp8_module():
+    return get_optional_module("ktransformers.ktransformers_ext.triton.fp8gemm")
+
+
+def get_triton_fp8_ops():
+    module = get_triton_fp8_module()
+    if module is None:
+        return None
+    return module.fp8_gemm, module.act_quant, module.weight_dequant
+
+
 def load_triton_fp8_ops(feature: str):
+    ops = get_triton_fp8_ops()
+    if ops is not None:
+        return ops
+
     module = require_optional_module(
         "ktransformers.ktransformers_ext.triton.fp8gemm",
         feature,

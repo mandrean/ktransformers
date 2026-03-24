@@ -8,7 +8,7 @@ import os
 from enum import IntEnum
 import torch
 from safetensors import safe_open
-from ktransformers.util.optional_extensions import load_triton_fp8_ops
+from ktransformers.util.fp8 import dequantize_fp8_weight
 from ktransformers.util.custom_gguf import *
 from safetensors.torch import save_file
 from abc import ABC, abstractmethod
@@ -88,12 +88,14 @@ class SafeTensorLoader(ModelLoader):
             pass
         else:
             raise KeyError(f"Key {key} not found in Safetensor files")
+        return self._get_tensor(key).to(device)
+
+    def _get_tensor(self, key: str):
         file = self.tensor_file_map[key]
         f = self.file_handle_map.get(file)
         if f is None:
             raise FileNotFoundError(f"File {file} not found in Safetensor files")
-        tensor = f.get_tensor(key)
-        return tensor.to(device)
+        return f.get_tensor(key)
 
     def load_experts(self, key: str, device: str="cpu"):
         '''
@@ -235,16 +237,12 @@ class SafeTensorLoader(ModelLoader):
             key = translate_name_to_gguf(key)
         else:
             raise KeyError(f"Key {key} not found in Safetensor files")
-        file = self.tensor_file_map[key]
-        f = self.file_handle_map.get(file)
-        if f is None:
-            raise FileNotFoundError(f"File {file} not found in Safetensor files")
-        tensor = f.get_tensor(key).to(device)
+        tensor = self._get_tensor(key)
         if key.endswith(".weight"):
-            if key[:-7] + ".weight_scale_inv" in self.tensor_file_map:
-                weight_scale_inv = f.get_tensor(key[:-7] + ".weight_scale_inv").to(device)
-                _, _, weight_dequant = load_triton_fp8_ops("FP8 safetensor dequantization")
-                tensor = weight_dequant(tensor, weight_scale_inv)
+            scale_name = key[:-7] + ".weight_scale_inv"
+            if scale_name in self.tensor_file_map:
+                weight_scale_inv = self._get_tensor(scale_name)
+                return dequantize_fp8_weight(tensor, weight_scale_inv, device=device)
         return tensor.to(device)
     
     def has_tensor(self, name: str):
