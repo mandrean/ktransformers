@@ -33,6 +33,13 @@ default_optimize_rules = {
     "MixtralForCausalLM": ktransformer_rules_dir + "Mixtral.yaml",
 }
 
+default_serve_optimize_rules = {
+    "DeepseekV2ForCausalLM": ktransformer_rules_dir + "DeepSeek-V2-Chat-serve.yaml",
+    "DeepseekV3ForCausalLM": ktransformer_rules_dir + "DeepSeek-V3-Chat-serve.yaml",
+    "Qwen2MoeForCausalLM": ktransformer_rules_dir + "Qwen2-serve.yaml",
+    "Qwen3MoeForCausalLM": ktransformer_rules_dir + "Qwen3Moe-serve.yaml",
+}
+
 
 xpu_optimize_rules = {
     "DeepseekV2ForCausalLM": ktransformer_rules_dir + "xpu/DeepSeek-V2-Chat.yaml",
@@ -48,10 +55,21 @@ mps_optimize_rules = {
     "MixtralForCausalLM": ktransformer_rules_dir + "mps/Mixtral.yaml",
 }
 
+mps_serve_optimize_rules = {
+    "DeepseekV2ForCausalLM": ktransformer_rules_dir + "mps/DeepSeek-V2-Chat-serve.yaml",
+    "DeepseekV3ForCausalLM": ktransformer_rules_dir + "mps/DeepSeek-V3-Chat-serve.yaml",
+    "Qwen2MoeForCausalLM": ktransformer_rules_dir + "mps/Qwen2-serve.yaml",
+    "Qwen3MoeForCausalLM": ktransformer_rules_dir + "mps/Qwen3Moe-serve.yaml",
+}
+
 
 backend_optimize_rules = {
     "xpu": xpu_optimize_rules,
     "mps": mps_optimize_rules,
+}
+
+backend_serve_optimize_rules = {
+    "mps": mps_serve_optimize_rules,
 }
 
 
@@ -61,6 +79,14 @@ def resolve_default_optimize_rule(architecture: str, device: str | None) -> str 
     if architecture in backend_rules:
         return backend_rules[architecture]
     return default_optimize_rules.get(architecture)
+
+
+def resolve_default_serve_optimize_rule(architecture: str, device: str | None) -> str | None:
+    resolved_device = resolve_runtime_device(device)
+    backend_rules = backend_serve_optimize_rules.get(get_device_type(resolved_device), {})
+    if architecture in backend_rules:
+        return backend_rules[architecture]
+    return default_serve_optimize_rules.get(architecture)
 
 
 def xpu_fp16_model(config) -> bool:

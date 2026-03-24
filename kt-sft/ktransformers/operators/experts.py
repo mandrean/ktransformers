@@ -1391,7 +1391,7 @@ def _build_experts_backend(
     config: PretrainedConfig,
     orig_module: nn.Module,
     device: str,
-    out_device: str,
+    output_device: str,
     **kwargs,
 ):
     if op_name is None:
@@ -1406,7 +1406,7 @@ def _build_experts_backend(
         n_routed_experts=len(orig_module),
         orig_module=orig_module,
         device=device,
-        out_device=out_device,
+        out_device=output_device,
         **backend_kwargs,
     )
 

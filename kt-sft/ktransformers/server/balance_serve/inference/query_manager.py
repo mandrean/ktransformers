@@ -72,9 +72,9 @@ class QueryManager:
     device: torch.device
     query_map : dict[int, QueryInfo]
 
-    def __init__(self, page_size = 256, device = torch.device('cuda')):
+    def __init__(self, page_size = 256, device = None):
         self.page_size = page_size
-        self.device = device
+        self.device = torch.device("cpu") if device is None else torch.device(device)
         self.query_map = {}
 
     def add_query(self, batch: sched_ext.BatchQueryTodo):

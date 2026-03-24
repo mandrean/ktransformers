@@ -22,7 +22,10 @@ from ktransformers.models.configuration_deepseek_v3 import DeepseekV3Config
 
 torch.set_grad_enabled(False)
 torch.set_default_dtype(torch.bfloat16)
-import flashinfer
+try:
+    import flashinfer
+except ImportError:
+    flashinfer = None
 
 class KDeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
 
@@ -42,6 +45,9 @@ class KDeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         
     def init_wrapper(self, use_cuda_graph, device, max_batch_size, max_pages):
         self.use_cuda_graph = use_cuda_graph
+        if str(device).split(":", 1)[0] != "cuda" or flashinfer is None:
+            self.wrapper = None
+            return
         self.workspace_buffer = torch.empty(128 * 1024 * 1024, dtype=torch.int8).to(0)
         self.qo_indptr_buf = torch.empty((max_batch_size+2,), dtype=torch.int32, device=device)
         self.paged_kv_indptr_buf = torch.empty((max_batch_size+2,), dtype=torch.int32, device=device)
@@ -60,11 +66,12 @@ class KDeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
 
     def batch_embeddings(self, batch: ForwardBatchInput, device="cuda:0"):
         features = []
+        target_dtype = torch.float16 if str(device).split(":", 1)[0] == "mps" else torch.bfloat16
         for i in range(batch.batch_size):
             tokens = batch.minibatch.tokens.contiguous()
             feature = (
                 self.model.embed_tokens(tokens.to(torch.device('cpu')))
-                .to(torch.bfloat16)
+                .to(target_dtype)
                 .to(device=device)
             )
             features.append(feature)
@@ -82,17 +89,39 @@ class KDeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         page_offset: torch.Tensor | None = None,
         cuda_graph_idx: int | None = -1
     ) -> ForwardBatchOutput:
-        current_stream = torch.cuda.current_stream()
-
-        forward_batch_output = ForwardBatchOutput()
-
-        
         hidden_states = features[0]
+        if hidden_states.device.type != "cuda":
+            residual = torch.zeros_like(hidden_states)
+            for i, decode_layer in enumerate(self.model.layers):
+                hidden_states, residual = decode_layer.input_layernorm(hidden_states, num_tokens_tensors, residual)
+                hidden_states = decode_layer.self_attn(hidden_states, self.cache,
+                                                       position_ids=batch.minibatch.position_ids,
+                                                       wrapper=None, num_tokens_tensors=num_tokens_tensors,
+                                                       page_idx=page_idx,
+                                                       page_offset=page_offset,
+                                                       q_indptr=batch.minibatch.q_indptr,
+                                                       kv_indices=batch.minibatch.kv_indices,
+                                                       kv_indptr=batch.minibatch.kv_indptr,
+                                                       last_page_len=batch.minibatch.kv_last_page_len,
+                                                       )
+
+                hidden_states, residual = decode_layer.post_attention_layernorm(hidden_states, num_tokens_tensors, residual)
+                if i < self.config.first_k_dense_replace:
+                    hidden_states = decode_layer.mlp(hidden_states, num_tokens_tensors)
+                else:
+                    hidden_states = decode_layer.mlp(hidden_states.unsqueeze(0), num_tokens_tensors, cuda_graph_idx)
+                    hidden_states = hidden_states.squeeze(0)
+            forward_batch_output = ForwardBatchOutput()
+            local_logit = self.lm_head(self.model.norm(hidden_states, num_tokens_tensors, residual)[0], num_tokens_tensors)
+            forward_batch_output.logits.append(local_logit)
+            return forward_batch_output
+
+        current_stream = torch.cuda.current_stream()
+        forward_batch_output = ForwardBatchOutput()
 
         with torch.cuda.stream(current_stream):
             residual = torch.zeros_like(hidden_states)
             for i, decode_layer in enumerate(self.model.layers):
-                # can't use now, only one flashinfer wrapper
                 if self.model.transfer_map is not None and i in self.model.transfer_map:
                     prev_stream = torch.cuda.current_stream()
                     cur_device = self.model.transfer_map[i]
@@ -115,7 +144,11 @@ class KDeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
                                                        position_ids=batch.minibatch.position_ids, 
                                                        wrapper=self.wrapper, num_tokens_tensors=num_tokens_tensors, 
                                                        page_idx=page_idx,
-                                                       page_offset=page_offset
+                                                       page_offset=page_offset,
+                                                       q_indptr=batch.minibatch.q_indptr,
+                                                       kv_indices=batch.minibatch.kv_indices,
+                                                       kv_indptr=batch.minibatch.kv_indptr,
+                                                       last_page_len=batch.minibatch.kv_last_page_len,
                                                        )
 
                 hidden_states, residual = decode_layer.post_attention_layernorm(hidden_states, num_tokens_tensors, residual)
@@ -142,7 +175,8 @@ class KDeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         sm_scale: float,
         q_data_type: torch.dtype,
         kv_data_type: torch.dtype,):
+        if self.wrapper is None:
+            return
         minibatch = batch.minibatch
         self.wrapper.plan(minibatch.q_indptr, minibatch.kv_indptr, minibatch.kv_indices, 
                           minibatch.kv_len, num_heads, head_dim_ckv, head_dim_kpe, page_size, causal, sm_scale, q_data_type, kv_data_type, bsz_tensors)
-        

@@ -28,7 +28,8 @@ class ForwardBatchInput:
         temperatures: torch.Tensor
         top_ps: torch.Tensor
 
-        def __init__(self, prefill_querys_info: list[QueryInfo], decode_querys_info: list[QueryInfo], prefill_s: list[int] = None, prefill_l: list[int] = None, device = torch.device('cuda'), page_size = 256):
+        def __init__(self, prefill_querys_info: list[QueryInfo], decode_querys_info: list[QueryInfo], prefill_s: list[int] = None, prefill_l: list[int] = None, device = None, page_size = 256):
+            device = torch.device("cpu") if device is None else torch.device(device)
             batch_decode = len(decode_querys_info)
             batch_prefill = len(prefill_querys_info)
 
@@ -91,7 +92,8 @@ class ForwardBatchInput:
 
             self.bsz_tensor = torch.tensor([self.batch_size], device=device, dtype=torch.int32)
 
-        def fill(self, prefill_querys_info: list[QueryInfo], decode_querys_info: list[QueryInfo], prefill_s: list[int] = None, prefill_l: list[int] = None, device = torch.device('cuda'), page_size = 256):
+        def fill(self, prefill_querys_info: list[QueryInfo], decode_querys_info: list[QueryInfo], prefill_s: list[int] = None, prefill_l: list[int] = None, device = None, page_size = 256):
+            device = torch.device("cpu") if device is None else torch.device(device)
             batch_decode = len(decode_querys_info)
             batch_prefill = len(prefill_querys_info)
 

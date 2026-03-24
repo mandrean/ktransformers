@@ -28,8 +28,14 @@ try:
     from flash_attn import flash_attn_func
 except:
     pass
-from ktransformers.operators.triton_attention import decode_attention_fwd_grouped 
-from ktransformers.operators.triton_attention_prefill import context_attention_fwd
+try:
+    from ktransformers.operators.triton_attention import decode_attention_fwd_grouped
+except ImportError:
+    decode_attention_fwd_grouped = None
+try:
+    from ktransformers.operators.triton_attention_prefill import context_attention_fwd
+except ImportError:
+    context_attention_fwd = None
 import os
 from ktransformers.operators.flashinfer_wrapper import flashinfer_enabled
 if flashinfer_enabled:
@@ -205,6 +211,10 @@ class KDeepseekV2Attention(BaseInjectedModule, DeepseekV2Attention):
             cache_position: Optional[torch.LongTensor] = None,
             **kwargs,
         ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
+        if decode_attention_fwd_grouped is None:
+            raise RuntimeError(
+                "Triton attention kernels are unavailable. Install Triton on CUDA systems or use an eager/MPS path instead."
+            )
 
         bsz, q_len, _ = hidden_states.size()
 

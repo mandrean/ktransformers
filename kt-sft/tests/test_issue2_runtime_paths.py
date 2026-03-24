@@ -6,7 +6,7 @@ from torch import nn
 
 from ktransformers.operators import attention as attention_mod
 from ktransformers.operators import experts as experts_mod
-from ktransformers.server.backend.interfaces import balance_serve as balance_serve_mod
+from ktransformers.util.model_runtime import resolve_default_serve_optimize_rule
 
 
 class FakeExpertsBackend:
@@ -94,9 +94,16 @@ def test_attention_forward_uses_active_tensor_device(monkeypatch):
     assert attn.forward(cuda_hidden_states) == "triton"
 
 
-def test_balance_serve_rejects_mps_early(monkeypatch):
-    monkeypatch.setattr(balance_serve_mod, "resolve_runtime_device", lambda device: "mps")
-    args = SimpleNamespace(device="auto")
-
-    with pytest.raises(RuntimeError, match="issues/7"):
-        balance_serve_mod.Engine(args=args, generated_token_queue=None, broadcast_endpoint="noop", kvcache_event=None)
+def test_balance_serve_resolves_mps_serve_rules():
+    assert resolve_default_serve_optimize_rule("DeepseekV2ForCausalLM", "mps").endswith(
+        "optimize_rules/mps/DeepSeek-V2-Chat-serve.yaml"
+    )
+    assert resolve_default_serve_optimize_rule("DeepseekV3ForCausalLM", "mps").endswith(
+        "optimize_rules/mps/DeepSeek-V3-Chat-serve.yaml"
+    )
+    assert resolve_default_serve_optimize_rule("Qwen2MoeForCausalLM", "mps").endswith(
+        "optimize_rules/mps/Qwen2-serve.yaml"
+    )
+    assert resolve_default_serve_optimize_rule("Qwen3MoeForCausalLM", "mps").endswith(
+        "optimize_rules/mps/Qwen3Moe-serve.yaml"
+    )

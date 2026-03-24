@@ -50,18 +50,8 @@ import subprocess
 import tempfile
 import atexit
 import signal
-from ktransformers.util.runtime import resolve_runtime_device
-
-
-ktransformer_rules_dir = (
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "./optimize/optimize_rules/") 
-)
-default_optimize_rules = {
-    # "DeepseekV3ForCausalLM": ktransformer_rules_dir + "Moonlight-16B-A3B-serve.yaml",
-    "DeepseekV3ForCausalLM": ktransformer_rules_dir + "DeepSeek-V3-Chat-serve.yaml",
-    "Qwen2MoeForCausalLM": ktransformer_rules_dir + "Qwen2-serve.yaml",
-    "Qwen3MoeForCausalLM": ktransformer_rules_dir + "Qwen3Moe-serve.yaml",
-}
+from ktransformers.util.model_runtime import resolve_default_serve_optimize_rule
+from ktransformers.util.runtime import device_supports_cuda_graph, resolve_runtime_device
 
 
 async def chat_stream(queue: asyncio.Queue, tokenizer: AutoTokenizer):
@@ -120,11 +110,9 @@ class Engine:
                 setattr(Config(), key, value)
 
         self.device = resolve_runtime_device(self.args.device or "auto")
-        if self.device == "mps":
-            raise RuntimeError(
-                "balance_serve does not support Apple Silicon / MPS yet. "
-                "Tracked separately in https://github.com/mandrean/ktransformers/issues/7."
-            )
+        self.args.device = self.device
+        self.use_cuda_graph = bool(self.args.use_cuda_graph and device_supports_cuda_graph(self.device))
+        self.args.use_cuda_graph = self.use_cuda_graph
         self.sched_client = SchedulerClient(args.sched_port)
         self.updates = []
 
@@ -173,8 +161,11 @@ class Engine:
             )
             
         if args.optimize_config_path is None:
-            optimize_config_path = default_optimize_rules[config.architectures[0]]
-               
+            optimize_config_path = resolve_default_serve_optimize_rule(config.architectures[0], self.device)
+            if optimize_config_path is None:
+                raise RuntimeError(
+                    f"No serve optimize rule found for architecture {config.architectures[0]} on device {self.device}"
+                )
         else:
             optimize_config_path = args.optimize_config_path
         gguf_path = args.gguf_path
@@ -183,7 +174,7 @@ class Engine:
                 "please input the path of your gguf file(gguf file in the dir containing input gguf file must all"
                 " belong to current model):"
             )
-        optimize_and_load_gguf(self.model, optimize_config_path, gguf_path, config)
+        optimize_and_load_gguf(self.model, optimize_config_path, gguf_path, config, default_device=self.device)
         self.model.generation_config = generation_config
         if self.model.generation_config.pad_token_id is None:
             self.model.generation_config.pad_token_id = self.model.generation_config.eos_token_id
@@ -200,12 +191,12 @@ class Engine:
         
 
         self.block_num = inference_context.k_cache[0].size(1)
-        self.model_runner = ModelRunner(self.model, self.device, self.args.use_cuda_graph, page_size = args.page_size, block_num=self.block_num)
+        self.model_runner = ModelRunner(self.model, self.device, self.use_cuda_graph, page_size = args.page_size, block_num=self.block_num)
         #@TODO add config
         if config.architectures[0] == "Qwen2MoeForCausalLM" or config.architectures[0] == "Qwen3MoeForCausalLM":
-            self.model.init_wrapper(self.args.use_cuda_graph, self.device, max(self.model_runner.cuda_graphs), args.max_batch_size, self.block_num) 
+            self.model.init_wrapper(self.use_cuda_graph, self.device, max(self.model_runner.cuda_graphs), args.max_batch_size, self.block_num)
         else:
-            self.model.init_wrapper(self.args.use_cuda_graph, self.device, args.max_batch_size, self.block_num)
+            self.model.init_wrapper(self.use_cuda_graph, self.device, args.max_batch_size, self.block_num)
 
         self.sampler = Sampler()
         self.query_manager = QueryManager(device = self.device, page_size = args.page_size)
@@ -280,7 +271,7 @@ class BalanceServeThreadContext(ThreadContext):
 
 def run_engine(args, token_queue, broadcast_endpoint, event, kvcache_event):
     engine = Engine(args, token_queue, broadcast_endpoint, kvcache_event)
-    if args.use_cuda_graph:
+    if engine.use_cuda_graph:
         engine.model_runner.warmup()
         
     event.set()
@@ -305,6 +296,10 @@ class BalanceServeInterface(BackendInterfaceBase):
 
     def __init__(self, args: ConfigArgs = default_args):
         self.args = args
+        self.device = resolve_runtime_device(args.device or "auto")
+        self.args.device = self.device
+        self.use_cuda_graph = bool(args.use_cuda_graph and device_supports_cuda_graph(self.device))
+        self.args.use_cuda_graph = self.use_cuda_graph
         self.queue_map:dict[int,asyncio.Queue] = {}
         self.thread_map: dict[int, int] = {}
         processes = []
@@ -411,7 +406,7 @@ class BalanceServeInterface(BackendInterfaceBase):
                 # await asyncio.sleep(1)
                 await asyncio.sleep(0)
     def tokenize_prompt(self, prompt: str):
-        input_ids = self.tokenizer.encode(prompt, return_tensors="pt").to(self.args.device)
+        input_ids = self.tokenizer.encode(prompt, return_tensors="pt").to(self.device)
         return input_ids
 
     def format_and_tokenize_input_ids(self, thread_id: ObjectID, messages: List):
@@ -419,7 +414,7 @@ class BalanceServeInterface(BackendInterfaceBase):
         # drop <think> token in chat template
         if input_str.endswith('<think>\n'):
             input_str = input_str[:-len('<think>\n')]
-        input_ids = self.tokenizer.encode(input_str, return_tensors="pt", add_special_tokens=False).to(self.args.device)
+        input_ids = self.tokenizer.encode(input_str, return_tensors="pt", add_special_tokens=False).to(self.device)
         logger.debug(f"get input ids of shape {input_ids.shape}")
         return input_ids
     
