@@ -78,7 +78,7 @@ class KExpertsBase(ABC):
         self.device = device
     
     @abstractmethod
-    def forward(self, input_tensor, expert_ids, weights):
+    def forward(self, input_tensor, expert_ids, weights, bsz_tensor=None, cuda_graph_idx=0):
         pass
 
     @abstractmethod
@@ -834,7 +834,7 @@ class KExpertsMarlin(KExpertsBase):
             res = {"gate": gate, "up": up, "down": down}
         return res
 
-    def forward(self, hidden_states_cpu: torch.Tensor, selected_experts_cpu: torch.Tensor, routing_weights_cpu: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states_cpu: torch.Tensor, selected_experts_cpu: torch.Tensor, routing_weights_cpu: torch.Tensor, bsz_tensor=None, cuda_graph_idx=0) -> torch.Tensor:
         org_dtype = hidden_states_cpu.dtype
         org_device = hidden_states_cpu.device
         hidden_states_cpu = hidden_states_cpu.to(self.device)
@@ -989,7 +989,7 @@ class KExpertsTorch(KExpertsBase):
             res = {"gate": gate, "up": up, "down": down}
         return res
 
-    def forward(self, hidden_states_cpu: torch.Tensor, selected_experts_cpu: torch.Tensor, routing_weights_cpu: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states_cpu: torch.Tensor, selected_experts_cpu: torch.Tensor, routing_weights_cpu: torch.Tensor, bsz_tensor=None, cuda_graph_idx=0) -> torch.Tensor:
         start_time = time.time()
 
         org_device = hidden_states_cpu.device
@@ -1176,13 +1176,178 @@ class KExpertsTorch(KExpertsBase):
 
     #     return final_hidden_states
 
+class KExpertsMPS(KExpertsBase):
+    expert_num: int
+    gate: torch.Tensor
+    up: torch.Tensor
+    down: torch.Tensor
+
+    def __init__(
+        self,
+        key: str,
+        gguf_loader: GGUFLoader,
+        config: PretrainedConfig,
+        n_routed_experts: int,
+        orig_module: nn.Module = None,
+        device: str = "mps",
+        out_device: str | None = None,
+        **kwargs,
+    ):
+        super().__init__(key, gguf_loader, config, orig_module, device, **kwargs)
+        self.expert_num = n_routed_experts
+        self.act_fn = ACT2FN[config.hidden_act]
+        self.device = device
+        self.out_device = out_device or device
+        self.elements_per_tensor = config.moe_intermediate_size * config.hidden_size
+        self.gate = [None for _ in range(self.expert_num)]
+        self.up = [None for _ in range(self.expert_num)]
+        self.down = [None for _ in range(self.expert_num)]
+        self.dtype = torch.float16
+
+    def load(self, w: dict | nn.Parameter | tuple | None = None, device: str | None = None, warmup: bool = False):
+        if device is None:
+            device = self.device
+        if not str(device).lower().startswith("mps"):
+            raise AssertionError("KExpertsMPS can only be loaded on MPS")
+
+        load_by_experts = False
+        if w is None:
+            w = self.load_weights()
+            load_by_experts = True
+
+        if load_by_experts and isinstance(w, dict):
+            if isinstance(self.gguf_loader, SafeTensorLoader):
+                for i in tqdm(range(self.expert_num), desc=f"Loading experts(safetensors) for {self.key}"):
+                    up_k = f"{self.key}.{i}.up_proj.weight"
+                    gate_k = f"{self.key}.{i}.gate_proj.weight"
+                    down_k = f"{self.key}.{i}.down_proj.weight"
+                    self.up[i] = self.gguf_loader.load_tensor(up_k, device=self.device).to(dtype=self.dtype).contiguous()
+                    self.gate[i] = self.gguf_loader.load_tensor(gate_k, device=self.device).to(dtype=self.dtype).contiguous()
+                    self.down[i] = self.gguf_loader.load_tensor(down_k, device=self.device).to(dtype=self.dtype).contiguous()
+            else:
+                for i in tqdm(range(self.expert_num), desc=f"Dequanting for KExpertsMPS {self.key}"):
+                    self.up[i] = self.gguf_loader.load_expert_tensor(
+                        self.key + ".ffn_up_exps.weight", w["up"], i, self.elements_per_tensor, device=self.device
+                    ).to(dtype=self.dtype)
+                    self.gate[i] = self.gguf_loader.load_expert_tensor(
+                        self.key + ".ffn_gate_exps.weight", w["gate"], i, self.elements_per_tensor, device=self.device
+                    ).to(dtype=self.dtype)
+                    self.down[i] = self.gguf_loader.load_expert_tensor(
+                        self.key + ".ffn_down_exps.weight", w["down"], i, self.elements_per_tensor, device=self.device
+                    ).to(dtype=self.dtype)
+        elif isinstance(w, dict):
+            for i in range(self.expert_num):
+                self.gate[i] = w["gate"][i, ...].to(device=device, dtype=self.dtype)
+                self.up[i] = w["up"][i, ...].to(device=device, dtype=self.dtype)
+                self.down[i] = w["down"][i, ...].to(device=device, dtype=self.dtype)
+
+        self.up = nn.Parameter(torch.stack(self.up, dim=0))
+        self.gate = nn.Parameter(torch.stack(self.gate, dim=0))
+        self.down = nn.Parameter(torch.stack(self.down, dim=0))
+
+    def unload(self):
+        if self.gate is not None:
+            self.gate = None
+            self.up = None
+            self.down = None
+
+    def load_weights(self, override_key: str | None = None):
+        res = {}
+        if override_key is not None:
+            keys = override_key
+        else:
+            keys = [self.key]
+
+        gate = None
+        up = None
+        down = None
+
+        for key in keys:
+            if isinstance(self.gguf_loader, SafeTensorLoader):
+                res = self.gguf_loader.load_experts(key)
+                return {key: res}
+            elif key + ".ffn_gate_exps.weight" in self.gguf_loader.tensor_info:
+                gate = self.gguf_loader.get_mmap_tensor(key + ".ffn_gate_exps.weight")
+                up = self.gguf_loader.get_mmap_tensor(key + ".ffn_up_exps.weight")
+                down = self.gguf_loader.get_mmap_tensor(key + ".ffn_down_exps.weight")
+            else:
+                match = re.match(r'model\.layers\.(\d+)\.mlp\.experts(.*)', key)
+                if match:
+                    layer_id = match.group(1)
+                    suffix = match.group(2)
+                    key = f"blk.{layer_id}{suffix}"
+                    if key + ".ffn_gate_exps.weight" in self.gguf_loader.tensor_info:
+                        gate = self.gguf_loader.get_mmap_tensor(key + ".ffn_gate_exps.weight")
+                        up = self.gguf_loader.get_mmap_tensor(key + ".ffn_up_exps.weight")
+                        down = self.gguf_loader.get_mmap_tensor(key + ".ffn_down_exps.weight")
+            res = {"gate": gate, "up": up, "down": down}
+        return res
+
+    def forward(self, hidden_states_cpu: torch.Tensor, selected_experts_cpu: torch.Tensor, routing_weights_cpu: torch.Tensor, bsz_tensor=None, cuda_graph_idx=0) -> torch.Tensor:
+        output_device = hidden_states_cpu.device if hidden_states_cpu.device.type == "mps" else self.out_device
+        hidden_states_mps = hidden_states_cpu.to(self.device, dtype=self.dtype)
+        selected_experts_mps = selected_experts_cpu.to(self.device)
+        routing_weights_mps = routing_weights_cpu.to(self.device, dtype=self.dtype)
+
+        batch_sequence_length, hidden_dim = hidden_states_mps.size()
+        final_hidden_states = torch.zeros(
+            (batch_sequence_length, hidden_dim), dtype=self.dtype, device=self.device
+        )
+        expert_mask = torch.nn.functional.one_hot(
+            selected_experts_mps, num_classes=self.expert_num
+        ).permute(2, 1, 0)
+
+        for expert_idx in range(self.expert_num):
+            if not expert_mask[expert_idx].any():
+                continue
+            idx, top_x = torch.where(expert_mask[expert_idx])
+            current_state = hidden_states_mps[None, top_x].reshape(-1, hidden_dim)
+            gate_out = current_state @ self.gate[expert_idx, ...].T
+            activated = self.act_fn(gate_out)
+            up_out = current_state @ self.up[expert_idx, ...].T
+            hidden = activated * up_out
+            current_hidden_states = (
+                hidden @ self.down[expert_idx, ...].T
+            ) * routing_weights_mps[top_x, idx, None]
+            final_hidden_states.index_add_(0, top_x, current_hidden_states)
+
+        return final_hidden_states.to(dtype=hidden_states_cpu.dtype, device=output_device)
+
 
 EXPERTS_MAP = {
     "KExpertsCPU": KExpertsCPU,
     "KSFTExpertsCPU": KSFTExpertsCPU,
     "KExpertsTorch": KExpertsTorch,
+    "KExpertsMPS": KExpertsMPS,
     "KExpertsMarlin": KExpertsMarlin,
 }
+
+
+def _build_experts_backend(
+    op_name: str | None,
+    key: str,
+    gguf_loader: GGUFLoader,
+    config: PretrainedConfig,
+    orig_module: nn.Module,
+    device: str,
+    out_device: str,
+    **kwargs,
+):
+    if op_name is None:
+        return None
+    expert_cls = EXPERTS_MAP[op_name]
+    backend_kwargs = dict(kwargs)
+    backend_kwargs.pop("out_device", None)
+    return expert_cls(
+        key=key,
+        gguf_loader=gguf_loader,
+        config=config,
+        n_routed_experts=len(orig_module),
+        orig_module=orig_module,
+        device=device,
+        out_device=out_device,
+        **backend_kwargs,
+    )
 
 class KTransformersExperts(BaseInjectedModule, KExpertsBase):
     def __init__(self,
@@ -1198,14 +1363,28 @@ class KTransformersExperts(BaseInjectedModule, KExpertsBase):
                  **kwargs):
         BaseInjectedModule.__init__(self, key, gguf_loader, config, orig_module, prefill_device, generate_device, **kwargs)
         KExpertsBase.__init__(self, key, gguf_loader, config, orig_module, generate_device, **kwargs)
-        if generate_op is not None:
-            self.generate_experts = EXPERTS_MAP[generate_op](key, gguf_loader, config, len(orig_module), device=generate_device, **kwargs)
-        else:
-            self.generate_experts = None
-        if prefill_op is not None:
-            self.prefill_experts = EXPERTS_MAP[prefill_op](key, gguf_loader, config, len(orig_module), device=prefill_device, **kwargs)
-        else:
-            self.prefill_experts = None
+        generate_out_device = kwargs.get("out_device", generate_device)
+        prefill_out_device = kwargs.get("out_device", prefill_device)
+        self.generate_experts = _build_experts_backend(
+            generate_op,
+            key,
+            gguf_loader,
+            config,
+            orig_module,
+            generate_device,
+            generate_out_device,
+            **kwargs,
+        )
+        self.prefill_experts = _build_experts_backend(
+            prefill_op,
+            key,
+            gguf_loader,
+            config,
+            orig_module,
+            prefill_device,
+            prefill_out_device,
+            **kwargs,
+        )
         self.gpu_mlp_type = prefill_op
         self.cpu_mlp_type = generate_op
         self.mode = InferenceState.UNLOAD
@@ -1214,12 +1393,14 @@ class KTransformersExperts(BaseInjectedModule, KExpertsBase):
         # TODO support w as input
         if not mode: mode = InferenceState.GENERATE
         if mode == InferenceState.GENERATE:
-            self.prefill_experts.unload()
+            if self.prefill_experts is not None:
+                self.prefill_experts.unload()
             self.generate_experts.load(w, warmup=warmup)
             self.device = self.generate_experts.device
             self.mode = mode
         elif mode == InferenceState.PREFILL:
-            self.generate_experts.unload()
+            if self.generate_experts is not None:
+                self.generate_experts.unload()
             self.prefill_experts.load(w, warmup=warmup)
             self.device = self.prefill_experts.device
             self.mode = mode
@@ -1784,14 +1965,28 @@ class KTransformersExpertsV2(BaseInjectedModule, KExpertsBase):
                  **kwargs):
         BaseInjectedModule.__init__(self, key, gguf_loader, config, orig_module, generate_device, **kwargs)
         KExpertsBase.__init__(self, key, gguf_loader, config, orig_module, generate_device, **kwargs)
-        if generate_op is not None:
-            self.generate_experts = EXPERTS_MAP[generate_op](key, gguf_loader, config, len(orig_module), device=generate_device, **kwargs)
-        else:
-            self.generate_experts = None
-        if prefill_op is not None:
-            self.prefill_experts = EXPERTS_MAP[prefill_op](key, gguf_loader, config, len(orig_module), device=prefill_device, **kwargs)
-        else:
-            self.prefill_experts = None
+        generate_out_device = kwargs.get("out_device", generate_device)
+        prefill_out_device = kwargs.get("out_device", prefill_device)
+        self.generate_experts = _build_experts_backend(
+            generate_op,
+            key,
+            gguf_loader,
+            config,
+            orig_module,
+            generate_device,
+            generate_out_device,
+            **kwargs,
+        )
+        self.prefill_experts = _build_experts_backend(
+            prefill_op,
+            key,
+            gguf_loader,
+            config,
+            orig_module,
+            prefill_device,
+            prefill_out_device,
+            **kwargs,
+        )
         self.gpu_mlp_type = prefill_op
         self.cpu_mlp_type = generate_op
         self.mode = InferenceState.UNLOAD
@@ -1800,12 +1995,14 @@ class KTransformersExpertsV2(BaseInjectedModule, KExpertsBase):
         # TODO support w as input
         if not mode: mode = InferenceState.GENERATE
         if mode == InferenceState.GENERATE:
-            self.prefill_experts.unload()
+            if self.prefill_experts is not None:
+                self.prefill_experts.unload()
             self.generate_experts.load(w, warmup=warmup)
             self.device = self.generate_experts.device
             self.mode = mode
         elif mode == InferenceState.PREFILL:
-            self.generate_experts.unload()
+            if self.generate_experts is not None:
+                self.generate_experts.unload()
             self.prefill_experts.load(w, warmup=warmup)
             self.device = self.prefill_experts.device
             self.mode = mode

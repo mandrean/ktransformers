@@ -28,6 +28,13 @@ from ktransformers.util.custom_loader import ModelLoaderFactory, ModelLoader, Sa
 from ktransformers.operators import base_operator
 from ktransformers.models.custom_cache import StaticCache
 from ktransformers.util.cuda_graph_runner import CUDAGraphRunner
+from ktransformers.util.runtime import (
+    device_supports_cuda_graph,
+    normalize_torch_device,
+    resolve_runtime_device,
+    set_runtime_device,
+    synchronize_runtime_device,
+)
 from ktransformers.util.textstream import TextStreamer
 from ktransformers.util.globals import GLOBAL_CONFIG
 if not torch.xpu.is_available():
@@ -151,7 +158,7 @@ def get_device(gguf_module_key:str, device_map:dict):
     elif gguf_module_key.replace("model.layers", "blk") in device_map:
         return device_map[gguf_module_key.replace("model.layer", "blk")]["generate_device"]
     else:
-        return "cuda"
+        return resolve_runtime_device("auto")
 
 def get_all_used_cuda_device(device_map:dict):
     all_device_list = set()
@@ -253,14 +260,7 @@ def load_cur_state_dict(module: nn.Module, gguf_loader: ModelLoader, prefix: str
 
 def sync_all_device(all_device_list):
     for device in all_device_list:
-        if "cuda" in device.lower():
-            torch.cuda.synchronize(device)
-        elif "xpu" in device.lower():
-            torch.xpu.synchronize(device)
-        else:
-            raise RuntimeError("The device {} is not available".format(device))
-
-torch_device_mapping ={"cuda": "cuda:0", "xpu": "xpu:0"}
+        synchronize_runtime_device(device)
 
 def xpu_fp16_model(config):
     # This function is to check if we run this model on XPU with FP16 dtype
@@ -349,9 +349,8 @@ def prefill_and_generate(model, tokenizer, inputs, max_new_tokens=10000, use_cud
     torch._dynamo.config.suppress_errors = True
     batch_size, seq_length = inputs.shape
     device_map = model.gguf_loader.tensor_device_map
-    torch_device = get_device('model.layers.0.self_attn', device_map)
-    # torch_device = "cuda:0" if torch_device == "cuda" else torch_device
-    torch_device = torch_device_mapping[torch_device] if torch_device in torch_device_mapping else torch_device
+    torch_device = normalize_torch_device(get_device('model.layers.0.self_attn', device_map))
+    use_cuda_graph = use_cuda_graph and device_supports_cuda_graph(torch_device)
     inputs = inputs.to(torch_device)
     all_cuda_device = get_all_used_cuda_device(device_map)
 
@@ -363,15 +362,8 @@ def prefill_and_generate(model, tokenizer, inputs, max_new_tokens=10000, use_cud
         if use_cuda_graph:
             logits = cuda_graph_runner(cur_token, position_ids, cache_position)
         else:
-            # custom_stream = torch.cuda.Stream()
-            if torch.cuda.is_available():
-                torch.cuda.set_device(torch_device)
-            elif torch.xpu.is_available():
-                torch.xpu.set_device(torch_device)
-            else:
-                raise RuntimeError(f"The device: {torch_device} is not available")
+            set_runtime_device(torch_device)
             inputs_embeds = model.model.embed_tokens(cur_token.to("cpu")).to(torch_device)
-            # with torch.cuda.stream(custom_stream):
             logits=model(inputs_embeds=inputs_embeds,
                         position_ids=position_ids,
                         cache_position=cache_position,
@@ -406,12 +398,7 @@ def prefill_and_generate(model, tokenizer, inputs, max_new_tokens=10000, use_cud
         
         return logits
     
-    if torch.cuda.is_available():
-        torch.cuda.set_device(torch_device)
-    elif torch.xpu.is_available():
-        torch.xpu.set_device(torch_device)
-    else:
-        raise RuntimeError(f"The device: {torch_device} is not available")
+    set_runtime_device(torch_device)
     with torch.no_grad():
         
         stream = TextStreamer(tokenizer)
@@ -540,8 +527,8 @@ def prefill_and_generate_capture(
     torch._dynamo.config.suppress_errors = True
     batch_size, seq_length = inputs.shape
     device_map = model.gguf_loader.tensor_device_map
-    torch_device = get_device('model.layers.0.self_attn', device_map)
-    torch_device = torch_device_mapping.get(torch_device, torch_device)
+    torch_device = normalize_torch_device(get_device('model.layers.0.self_attn', device_map))
+    use_cuda_graph = use_cuda_graph and device_supports_cuda_graph(torch_device)
     inputs = inputs.to(torch_device)
     all_cuda_device = get_all_used_cuda_device(device_map)
     tokens = []
@@ -552,15 +539,8 @@ def prefill_and_generate_capture(
         if use_cuda_graph:
             logits = cuda_graph_runner(cur_token, position_ids, cache_position)
         else:
-            # custom_stream = torch.cuda.Stream()
-            if torch.cuda.is_available():
-                torch.cuda.set_device(torch_device)
-            elif torch.xpu.is_available():
-                torch.xpu.set_device(torch_device)
-            else:
-                raise RuntimeError(f"The device: {torch_device} is not available")
+            set_runtime_device(torch_device)
             inputs_embeds = model.model.embed_tokens(cur_token.to("cpu")).to(torch_device)
-            # with torch.cuda.stream(custom_stream):
             logits=model(inputs_embeds=inputs_embeds,
                         position_ids=position_ids,
                         cache_position=cache_position,
@@ -594,12 +574,7 @@ def prefill_and_generate_capture(
         
         return logits
 
-    if torch.cuda.is_available():
-        torch.cuda.set_device(torch_device)
-    elif torch.xpu.is_available():
-        torch.xpu.set_device(torch_device)
-    else:
-        raise RuntimeError(f"The device: {torch_device} is not available")
+    set_runtime_device(torch_device)
 
     with torch.no_grad():
         stream = SilentCaptureStreamer(tokenizer)

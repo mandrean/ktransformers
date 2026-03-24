@@ -50,6 +50,7 @@ import subprocess
 import tempfile
 import atexit
 import signal
+from ktransformers.util.runtime import resolve_runtime_device
 
 
 ktransformer_rules_dir = (
@@ -118,7 +119,12 @@ class Engine:
             if value is not None and hasattr(Config(), key):
                 setattr(Config(), key, value)
 
-        self.device = self.args.device
+        self.device = resolve_runtime_device(self.args.device or "auto")
+        if self.device == "mps":
+            raise RuntimeError(
+                "balance_serve does not support Apple Silicon / MPS yet. "
+                "Tracked separately in https://github.com/mandrean/ktransformers/issues/7."
+            )
         self.sched_client = SchedulerClient(args.sched_port)
         self.updates = []
 

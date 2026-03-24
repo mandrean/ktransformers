@@ -694,7 +694,7 @@ class KDeepseekV2Attention(BaseInjectedModule, DeepseekV2Attention):
         cache_position: Optional[torch.LongTensor] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
-        if torch.xpu.is_available():
+        if hidden_states.device.type == "xpu":
             return self.forward_xpu(
                 hidden_states,
                 attention_mask,
@@ -707,6 +707,7 @@ class KDeepseekV2Attention(BaseInjectedModule, DeepseekV2Attention):
             )
         elif (os.name == 'nt'
               or get_compute_capability() < 8
+              or hidden_states.device.type == 'mps'
               or hidden_states.device.type == 'cpu'
               or device_manager.gpu_vendor != GPUVendor.NVIDIA):
             return self.forward_windows(

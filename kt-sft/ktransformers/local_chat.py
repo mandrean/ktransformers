@@ -33,7 +33,18 @@ from ktransformers.models.modeling_qwen2_moe import Qwen2MoeForCausalLM
 from ktransformers.models.modeling_deepseek_v3 import DeepseekV3ForCausalLM
 from ktransformers.models.modeling_llama import LlamaForCausalLM
 from ktransformers.models.modeling_mixtral import MixtralForCausalLM
-from ktransformers.util.utils import load_weights, prefill_and_generate, prefill_and_generate_capture, get_compute_capability, xpu_fp16_model
+from ktransformers.util.model_runtime import (
+    custom_models,
+    default_optimize_rules,
+    prepare_model_runtime,
+    resolve_default_optimize_rule,
+)
+from ktransformers.util.runtime import (
+    device_supports_cuda_graph,
+    get_device_type,
+    resolve_runtime_device,
+)
+from ktransformers.util.utils import load_weights, prefill_and_generate, prefill_and_generate_capture, get_compute_capability
 from ktransformers.server.config.config import Config
 from ktransformers.operators.flashinfer_wrapper import flashinfer_enabled
 from ktransformers.util.vendors import device_manager, get_device, to_device, GPUVendor
@@ -64,26 +75,6 @@ def write_to_file(content, file_path: str = 'ktransformers/mark_content.txt', mo
     with open(file_path, mode, encoding=encoding) as f:
         f.write(content) 
 
-custom_models = {
-    "DeepseekV2ForCausalLM": DeepseekV2ForCausalLM,
-    "DeepseekV3ForCausalLM": DeepseekV3ForCausalLM,
-    "Qwen2MoeForCausalLM": Qwen2MoeForCausalLM,
-    "LlamaForCausalLM": LlamaForCausalLM,
-    "MixtralForCausalLM": MixtralForCausalLM,
-}
-
-ktransformer_rules_dir = (
-    os.path.dirname(os.path.abspath(__file__)) + "/optimize/optimize_rules/"
-)
-default_optimize_rules = {
-    "DeepseekV2ForCausalLM": ktransformer_rules_dir + "DeepSeek-V2-Chat.yaml",
-    "DeepseekV3ForCausalLM": ktransformer_rules_dir + "DeepSeek-V3-Chat.yaml",
-    "Qwen2MoeForCausalLM": ktransformer_rules_dir + "Qwen2-57B-A14B-Instruct.yaml",
-    "LlamaForCausalLM": ktransformer_rules_dir + "Internlm2_5-7b-Chat-1m.yaml",
-    "MixtralForCausalLM": ktransformer_rules_dir + "Mixtral.yaml",
-}
-
-
 def local_chat(
     model_path: str | None = None,
     model_config_path: str | None = None,
@@ -96,7 +87,7 @@ def local_chat(
     mode: str = "normal",
     force_think: bool = False,
     chunk_size: int = 8192,
-    device: str = "cuda",
+    device: str = "auto",
     is_sft: bool = False,
     sft_data_path: str | None = None,
     save_adapter_path: str | None = None,
@@ -109,15 +100,18 @@ def local_chat(
 
     if not is_sft:
         torch.set_grad_enabled(False)
-        
+
     if is_sft == True or use_adapter == True:
         GLOBAL_CONFIG._config["mod"] = "sft"
     else:
         GLOBAL_CONFIG._config["mod"] = "infer"
 
+    runtime_device = resolve_runtime_device(device)
+    runtime_device_type = get_device_type(runtime_device)
+
     Config().cpu_infer = cpu_infer
     Config().chunk_size = chunk_size
-    if torch.xpu.is_available():
+    if not device_supports_cuda_graph(runtime_device):
         use_cuda_graph = False
 
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
@@ -127,39 +121,22 @@ def local_chat(
         config = AutoConfig.from_pretrained(model_config_path, trust_remote_code=True)
     if mode == 'long_context':
         assert config.architectures[0] == "LlamaForCausalLM", "only LlamaForCausalLM support long_context mode"
-        torch.set_default_dtype(torch.float16)
-    elif xpu_fp16_model(config):
-        torch.set_default_dtype(torch.float16)
-    else:
-        torch.set_default_dtype(config.torch_dtype)
+    torch.set_default_dtype(prepare_model_runtime(config, runtime_device, mode=mode))
 
     with torch.device("meta"):
         if config.architectures[0] in custom_models:
             print("using custom modeling_xxx.py.")
-            if (
-                "Qwen2Moe" in config.architectures[0]
-            ):  # Qwen2Moe must use flash_attention_2 to avoid overflow.
-                config._attn_implementation = "flash_attention_2"
-            if "Llama" in config.architectures[0]:
-                config._attn_implementation = "eager"
-            if "Mixtral" in config.architectures[0]:
-                config._attn_implementation = "flash_attention_2"
-            if torch.xpu.is_available():
-                config._attn_implementation = "eager"
             model = custom_models[config.architectures[0]](config)
         else:
-            if torch.xpu.is_available():
-                attn_implementation = "eager"
-            else:
-                attn_implementation = "flash_attention_2"
+            attn_implementation = "eager" if runtime_device_type != "cuda" else "flash_attention_2"
             model = AutoModelForCausalLM.from_config(
                 config, trust_remote_code=True, attn_implementation=attn_implementation
             )
 
     if optimize_config_path is None:
-        if config.architectures[0] in default_optimize_rules:
+        optimize_config_path = resolve_default_optimize_rule(config.architectures[0], runtime_device)
+        if optimize_config_path is not None:
             print("using default_optimize_rule for", config.architectures[0])
-            optimize_config_path = default_optimize_rules[config.architectures[0]]
         else:
             optimize_config_path = input(
                 "please input the path of your rule file(yaml file containing optimize rules):"
@@ -169,9 +146,14 @@ def local_chat(
         gguf_path = input(
             "please input the path of your gguf file(gguf file in the dir containing input gguf file must all belong to current model):"
         )
-        
     GLOBAL_CONFIG._config["mod"] = "infer"
-    optimize_and_load_gguf(model, optimize_config_path, gguf_path, config)
+    optimize_and_load_gguf(
+        model,
+        optimize_config_path,
+        gguf_path,
+        config,
+        default_device=runtime_device,
+    )
 
     model.train()
 
@@ -187,7 +169,7 @@ def local_chat(
         GLOBAL_CONFIG._config["mod"] = "sft"
         if is_sft == True:
             raise AttributeError("We do not support more than one adapter up to now...")
-        
+
         if use_adapter_path.endswith('.gguf'):
             inject_lora_layer(model, use_adapter_path)
             adapter_gguf_loader = GGUFLoader(use_adapter_path)
@@ -197,14 +179,14 @@ def local_chat(
             inject_lora_layer(model, use_adapter_path)
             
             adapter_loader = SafeTensorLoader(use_adapter_path)
-            device = next(model.parameters()).device
+            adapter_device = next(model.parameters()).device
             
             # for name, param in model.named_parameters():
             #     print(name, param.shape)
 
             for key in adapter_loader.tensor_file_map.keys():
                 try:
-                    tensor = adapter_loader.load_tensor(key, device=device)
+                    tensor = adapter_loader.load_tensor(key, device=adapter_device)
                     
                     model_key = key.replace("base_model.model.", "")
                     model_key = model_key.replace(".weight", ".default.weight")
@@ -292,12 +274,12 @@ def local_chat(
 
             if system != "Windows" and (config.architectures[0] == "DeepseekV2ForCausalLM" or config.architectures[0] == "DeepseekV3ForCausalLM") and flashinfer_enabled and get_compute_capability() >= 8 and device_manager.gpu_vendor == GPUVendor.NVIDIA:
                 prediction = prefill_and_generate_capture(
-                    model, tokenizer, input_tensor.to(device), max_new_tokens, use_cuda_graph, mode = mode, force_think = force_think, chunk_size = chunk_size,
+                    model, tokenizer, input_tensor.to(runtime_device), max_new_tokens, use_cuda_graph, mode = mode, force_think = force_think, chunk_size = chunk_size,
                     use_flashinfer_mla = True, num_heads = config.num_attention_heads, head_dim_ckv = config.kv_lora_rank, head_dim_kpe = config.qk_rope_head_dim, q_head_dim = config.qk_rope_head_dim + config.qk_nope_head_dim, echo_stream=False
                 )
             else:
                 prediction = prefill_and_generate_capture(
-                    model, tokenizer, input_tensor.to(device), max_new_tokens, use_cuda_graph, mode = mode, force_think = force_think, chunk_size = chunk_size,echo_stream=False,
+                    model, tokenizer, input_tensor.to(runtime_device), max_new_tokens, use_cuda_graph, mode = mode, force_think = force_think, chunk_size = chunk_size,echo_stream=False,
                 )
             # print(f"prediction:{prediction}")
             sample["label"] = label
@@ -373,12 +355,12 @@ def local_chat(
 
         if system != "Windows" and (config.architectures[0] == "DeepseekV2ForCausalLM" or config.architectures[0] == "DeepseekV3ForCausalLM") and flashinfer_enabled and get_compute_capability() >= 8 and device_manager.gpu_vendor == GPUVendor.NVIDIA:
             generated = prefill_and_generate(
-                model, tokenizer, input_tensor.to(device), max_new_tokens, use_cuda_graph, mode = mode, force_think = force_think, chunk_size = chunk_size,
+                model, tokenizer, input_tensor.to(runtime_device), max_new_tokens, use_cuda_graph, mode = mode, force_think = force_think, chunk_size = chunk_size,
                 use_flashinfer_mla = True, num_heads = config.num_attention_heads, head_dim_ckv = config.kv_lora_rank, head_dim_kpe = config.qk_rope_head_dim, q_head_dim = config.qk_rope_head_dim + config.qk_nope_head_dim
             )
         else:
             generated = prefill_and_generate(
-                model, tokenizer, input_tensor.to(device), max_new_tokens, use_cuda_graph, mode = mode, force_think = force_think, chunk_size = chunk_size,
+                model, tokenizer, input_tensor.to(runtime_device), max_new_tokens, use_cuda_graph, mode = mode, force_think = force_think, chunk_size = chunk_size,
             )
 
 
@@ -449,4 +431,3 @@ if __name__ == "__main__":
             test_data_path="/home/lpl/LLaMA-Factory-KT/data/mcq_test.json",
             output_dir="/mnt/data/lpl/test_adapter/Kllama_deepseekV2_AfriMed_mcq/baselines",
         )
-        
