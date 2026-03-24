@@ -104,7 +104,8 @@ class KLinearBase(nn.Module, ABC):
         **kwargs,
     ):
         # super().__init__(key, gguf_loader, config, orig_module, device, **kwargs)
-        super().__init__()
+        if "_modules" not in self.__dict__:
+            super().__init__()
         self.key = key
         self.gguf_loader = gguf_loader
         self.device = device

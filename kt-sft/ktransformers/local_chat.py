@@ -43,7 +43,13 @@ from ktransformers.util.runtime import (
     get_device_type,
     resolve_runtime_device,
 )
-from ktransformers.util.utils import load_weights, prefill_and_generate, prefill_and_generate_capture, get_compute_capability
+from ktransformers.util.utils import (
+    configure_deterministic_smoke_generation,
+    get_compute_capability,
+    load_weights,
+    prefill_and_generate,
+    prefill_and_generate_capture,
+)
 from ktransformers.server.config.config import Config
 from ktransformers.operators.flashinfer_wrapper import flashinfer_enabled
 from ktransformers.util.vendors import device_manager, get_device, to_device, GPUVendor
@@ -93,6 +99,8 @@ def local_chat(
     is_test_data: bool = False,
     test_data_path: str | None = None,
     output_dir: str | None = None,
+    deterministic_smoke: bool = False,
+    seed: int = 0,
 ):
 
     if not is_sft:
@@ -215,6 +223,9 @@ def local_chat(
     # model.generation_config = GenerationConfig.from_pretrained(model_path)
     if model.generation_config.pad_token_id is None:
         model.generation_config.pad_token_id = model.generation_config.eos_token_id
+    configure_deterministic_smoke_generation(
+        model, deterministic_smoke=deterministic_smoke, seed=seed
+    )
     model.eval()
     logging.basicConfig(level=logging.INFO)
     
@@ -389,6 +400,8 @@ if __name__ == "__main__":
         parser.add_argument("--is_test_data", type=lambda x: x.lower() == "true", default=False)
         parser.add_argument("--test_data_path", default=None)
         parser.add_argument("--output_dir", default=None)
+        parser.add_argument("--deterministic_smoke", action="store_true")
+        parser.add_argument("--seed", type=int, default=0)
 
         args = parser.parse_args()
 
@@ -407,7 +420,9 @@ if __name__ == "__main__":
             use_adapter_path=args.use_adapter_path,
             is_test_data=args.is_test_data,
             test_data_path=args.test_data_path,
-            output_dir= args.output_dir
+            output_dir= args.output_dir,
+            deterministic_smoke=args.deterministic_smoke,
+            seed=args.seed,
         )
 
     else:
