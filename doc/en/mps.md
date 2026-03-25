@@ -33,7 +33,7 @@ This support is still **Experimental**. It is intended to make Apple-native loca
 
 - Apple support is **Experimental**
 - CUDA-only features such as CUDA graphs, Marlin, and FlashInfer are not available on MPS
-- `balance_serve` on Apple is still experimental compared with the standard `ktransformers` backend
+- `balance_serve` on Apple currently uses the Python `sched_ext` fallback; the restored native `csrc/balance_serve` backend is not yet a validated MPS-native path
 - for **fine-tuning on a Mac**, the practical path today is still plain **LLaMA-Factory on MPS** rather than `USE_KT=1`
 - TinyLlama is the recommended first validation target; larger models still depend heavily on unified memory size, GGUF choice, and overall quantization footprint
 

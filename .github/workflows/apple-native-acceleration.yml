@@ -46,13 +46,20 @@ jobs:
               - "kt-sft/ktransformers/util/fp8.py"
               - "kt-sft/ktransformers/util/custom_loader.py"
               - "kt-sft/ktransformers/util/weight_loader.py"
+              - "kt-sft/ktransformers/local_chat.py"
+              - "kt-sft/ktransformers/models/modeling_llama.py"
+              - "kt-sft/ktransformers/optimize/optimize.py"
               - "kt-sft/ktransformers/operators/linear.py"
               - "kt-sft/ktransformers/operators/experts.py"
               - "kt-sft/ktransformers/operators/flashinfer_wrapper.py"
+              - "kt-sft/ktransformers/util/prefill_debug.py"
+              - "kt-sft/ktransformers/util/utils.py"
               - "kt-sft/ktransformers/optimize/optimize_rules/mps/**"
               - "kt-sft/benchmarks/apple_native_acceleration.py"
               - "kt-sft/tests/test_fp8_safetensor_dequant.py"
               - "kt-sft/tests/test_apple_acceleration.py"
+              - "kt-sft/tests/test_apple_deterministic_smoke.py"
+              - "kt-sft/tests/test_tinyllama_prefill_debug.py"
               - "kt-sft/setup.py"
               - ".github/workflows/apple-native-acceleration.yml"
 
@@ -88,6 +95,8 @@ jobs:
     runs-on: macos-15
     env:
       PYTHONPATH: ${{ github.workspace }}/kt-sft
+      KTRANSFORMERS_TINYLLAMA_MODEL_PATH: ${{ github.workspace }}/models/TinyLlama
+      KTRANSFORMERS_TINYLLAMA_GGUF_PATH: ${{ github.workspace }}/models/TinyLlama-GGUF
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -110,11 +119,43 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install numpy pytest torch safetensors psutil torchviz packaging tqdm pyyaml "transformers==4.51.3" mlx
+          pip install numpy pytest torch safetensors psutil torchviz packaging tqdm pyyaml "transformers==4.51.3" mlx huggingface_hub sentencepiece
+
+      - name: Download TinyLlama smoke-test assets
+        run: |
+          mkdir -p models/TinyLlama models/TinyLlama-GGUF
+          python - <<'PY'
+          from huggingface_hub import hf_hub_download, snapshot_download
+
+          snapshot_download(
+              "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+              local_dir="models/TinyLlama",
+              allow_patterns=[
+                  "config.json",
+                  "generation_config.json",
+                  "special_tokens_map.json",
+                  "tokenizer.json",
+                  "tokenizer.model",
+                  "tokenizer_config.json",
+              ],
+          )
+          hf_hub_download(
+              "TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF",
+              filename="tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf",
+              local_dir="models/TinyLlama-GGUF",
+          )
+          PY
 
       - name: Run Apple acceleration correctness tests
         run: |
           pytest kt-sft/tests/test_fp8_safetensor_dequant.py kt-sft/tests/test_apple_acceleration.py -q
+
+      - name: Run Apple TinyLlama smoke and debug tests
+        run: |
+          pytest \
+            kt-sft/tests/test_apple_deterministic_smoke.py \
+            kt-sft/tests/test_tinyllama_prefill_debug.py \
+            -q
 
   apple-native-benchmarks:
     needs: [check-changes]

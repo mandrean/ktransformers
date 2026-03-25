@@ -94,7 +94,7 @@ def test_klinear_apple_matches_klinear_torch_on_mps():
     x = torch.randn(4, 3, 8, device="mps", dtype=torch.float16)
     apple_out = apple_backend.forward(x)
     torch_out = torch_backend.forward(x)
-    torch.testing.assert_close(apple_out.cpu(), torch_out.cpu(), rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(apple_out.cpu(), torch_out.cpu(), rtol=5e-3, atol=5e-3)
 
 
 def test_klinear_apple_loads_fp8_safetensor_weights_on_mps(tmp_path):

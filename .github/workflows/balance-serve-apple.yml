@@ -1,4 +1,4 @@
-name: PR Balance Serve Apple
+name: PR Balance Serve Python Fallback
 
 on:
   pull_request:
@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-balance-serve-apple-${{ github.ref }}
+  group: pr-balance-serve-fallback-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -63,7 +63,7 @@ jobs:
               - "kt-sft/ktransformers/optimize/optimize_rules/mps/*serve.yaml"
               - ".github/workflows/balance-serve-apple.yml"
 
-  balance-serve-linux:
+  balance-serve-fallback-linux:
     needs: [check-changes]
     if: always() && !failure() && !cancelled() &&
       (needs.check-changes.outputs.balance_serve == 'true' || github.event_name == 'workflow_dispatch')
@@ -94,18 +94,21 @@ jobs:
           python -m pip install --upgrade pip
           pip install numpy pytest torch safetensors packaging pyyaml "transformers==4.51.3" fastapi uvicorn pyzmq sqlalchemy
 
-      - name: Verify sched_ext import
+      - name: Verify Python sched_ext fallback import
         run: |
           python - <<'PY'
+          from pathlib import Path
           import sched_ext
-          print(sched_ext.__file__)
+          path = Path(sched_ext.__file__).resolve()
+          print(path)
+          assert path.name == "sched_ext.py", path
           PY
 
-      - name: Run balance_serve regression tests
+      - name: Run balance_serve fallback regression tests
         run: |
           pytest kt-sft/tests/test_issue2_runtime_paths.py kt-sft/tests/test_balance_serve_sched_ext.py -q
 
-  balance-serve-macos:
+  balance-serve-fallback-macos:
     needs: [check-changes]
     if: always() && !failure() && !cancelled() &&
       (needs.check-changes.outputs.balance_serve == 'true' || github.event_name == 'workflow_dispatch')
@@ -137,24 +140,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install numpy pytest torch safetensors packaging pyyaml "transformers==4.51.3" fastapi uvicorn pyzmq sqlalchemy
 
-      - name: Verify sched_ext import
+      - name: Verify Python sched_ext fallback import
         run: |
           python - <<'PY'
+          from pathlib import Path
           import sched_ext
           import torch
-          print(sched_ext.__file__)
+          path = Path(sched_ext.__file__).resolve()
+          print(path)
           print(torch.backends.mps.is_available())
+          assert path.name == "sched_ext.py", path
           PY
 
-      - name: Run balance_serve regression tests
+      - name: Run balance_serve fallback regression tests
         run: |
           pytest kt-sft/tests/test_issue2_runtime_paths.py kt-sft/tests/test_balance_serve_sched_ext.py -q
 
-  pr-test-balance-serve-finish:
+  pr-test-balance-serve-fallback-finish:
     needs:
       - check-changes
-      - balance-serve-linux
-      - balance-serve-macos
+      - balance-serve-fallback-linux
+      - balance-serve-fallback-macos
     if: always()
     runs-on: ubuntu-latest
     steps:

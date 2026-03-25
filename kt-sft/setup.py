@@ -93,16 +93,18 @@ extras_require = {
 
 with_balance = os.environ.get("USE_BALANCE_SERVE", "0") == "1"
 force_balance_native = os.environ.get("KTRANSFORMERS_FORCE_BALANCE_NATIVE", "0") == "1"
+SETUP_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SETUP_DIR.parent
 
 
 def balance_serve_native_deps_available() -> bool:
-    balance_root = Path("csrc") / "balance_serve"
+    balance_root = SETUP_DIR / "csrc" / "balance_serve"
     required_paths = [
         balance_root,
-        Path("third_party") / "pybind11",
-        Path("third_party") / "prometheus-cpp",
-        Path("third_party") / "xxHash",
-        Path("third_party") / "PhotonLibOS",
+        REPO_ROOT / "third_party" / "pybind11",
+        REPO_ROOT / "third_party" / "prometheus-cpp",
+        REPO_ROOT / "third_party" / "xxHash",
+        REPO_ROOT / "third_party" / "PhotonLibOS",
     ]
     missing = [str(path) for path in required_paths if not path.exists()]
     if missing:
@@ -721,7 +723,7 @@ else:
 ext_modules = [
     CMakeExtension("cpuinfer_ext", os.fspath(Path("").resolve() / "csrc" / "ktransformers_ext")),
 ]
-py_modules = ["sched_ext"] if (with_balance and Path("sched_ext.py").exists()) else []
+py_modules = ["sched_ext"] if (with_balance and (SETUP_DIR / "sched_ext.py").exists()) else []
 
 if not (KTRANSFORMERS_BUILD_XPU or KTRANSFORMERS_BUILD_MPS):
     ext_modules.append(ops_module)
@@ -739,16 +741,23 @@ if not (KTRANSFORMERS_BUILD_XPU or KTRANSFORMERS_BUILD_MPS):
         )
     )
 if with_balance:
-    native_balance_ready = balance_serve_native_deps_available()
-    if native_balance_ready:
-        print("using balance_serve")
-        ext_modules.append(
-            CMakeExtension("balance_serve", os.fspath(Path("").resolve()/ "csrc"/ "balance_serve"))
-        )
-    elif force_balance_native:
-        raise RuntimeError("KTRANSFORMERS_FORCE_BALANCE_NATIVE=1 was set, but native balance_serve build dependencies are missing.")
+    if KTRANSFORMERS_BUILD_MPS:
+        if force_balance_native:
+            raise RuntimeError(
+                "KTRANSFORMERS_FORCE_BALANCE_NATIVE=1 was set, but native balance_serve is not supported on Apple MPS; use the python sched_ext fallback instead."
+            )
+        print("using python sched_ext fallback for balance_serve on Apple; native MPS backend is not supported")
     else:
-        print("using python sched_ext fallback for balance_serve")
+        native_balance_ready = balance_serve_native_deps_available()
+        if native_balance_ready:
+            print("using balance_serve")
+            ext_modules.append(
+                CMakeExtension("balance_serve", os.fspath(SETUP_DIR / "csrc" / "balance_serve"))
+            )
+        elif force_balance_native:
+            raise RuntimeError("KTRANSFORMERS_FORCE_BALANCE_NATIVE=1 was set, but native balance_serve build dependencies are missing.")
+        else:
+            print("using python sched_ext fallback for balance_serve")
 
 setup(
     name=VersionInfo.PACKAGE_NAME,
