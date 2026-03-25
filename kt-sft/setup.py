@@ -746,7 +746,7 @@ else:
 ext_modules = []
 if not KTRANSFORMERS_BUILD_MPS or cpuinfer_native_deps_available():
     ext_modules.append(
-        CMakeExtension("cpuinfer_ext", os.fspath(Path("").resolve() / "csrc" / "ktransformers_ext"))
+        CMakeExtension("cpuinfer_ext", os.fspath(Path("csrc") / "ktransformers_ext"))
     )
 py_modules = ["sched_ext"] if (with_balance and (SETUP_DIR / "sched_ext.py").exists()) else []
 
@@ -772,7 +772,7 @@ if with_balance:
         ext_modules.append(
             CppExtension(
                 "sched_ext",
-                [os.fspath(SETUP_DIR / "csrc" / "balance_serve_mps" / "sched_ext.cpp")],
+                [os.fspath(Path("csrc") / "balance_serve_mps" / "sched_ext.cpp")],
                 extra_compile_args={
                     "cxx": [
                         "-O3",
@@ -790,7 +790,7 @@ if with_balance:
         if native_balance_ready:
             print("using balance_serve")
             ext_modules.append(
-                CMakeExtension("balance_serve", os.fspath(SETUP_DIR / "csrc" / "balance_serve"))
+                CMakeExtension("balance_serve", os.fspath(Path("csrc") / "balance_serve"))
             )
         elif force_balance_native:
             raise RuntimeError("KTRANSFORMERS_FORCE_BALANCE_NATIVE=1 was set, but native balance_serve build dependencies are missing.")

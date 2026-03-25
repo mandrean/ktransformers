@@ -147,6 +147,17 @@ jobs:
           cd kt-sft
           python setup.py build_ext --inplace
 
+      - name: Verify editable Apple native install
+        run: |
+          python -m pip install -e ./kt-sft --no-build-isolation --no-deps
+          python - <<'PY'
+          from pathlib import Path
+          import sched_ext
+          path = Path(sched_ext.__file__).resolve()
+          print(path)
+          assert path.suffix in {".so", ".pyd"}, path
+          PY
+
       - name: Verify native Apple sched_ext import
         run: |
           python - <<'PY'

@@ -52,10 +52,6 @@ torch::Device torch_device_for_string(const std::string &device_str) {
   return torch::Device(device_str);
 }
 
-std::vector<int64_t> tensor_shape(std::initializer_list<int64_t> dims) {
-  return std::vector<int64_t>(dims);
-}
-
 py::bytes pickle_dumps(const py::object &obj) {
   return py::module_::import("pickle").attr("dumps")(obj).cast<py::bytes>();
 }
@@ -793,7 +789,7 @@ PYBIND11_MODULE(sched_ext, m) {
           }));
 
   py::class_<scheduler::Scheduler, std::shared_ptr<scheduler::Scheduler>>(m, "Scheduler")
-      .def("run", &scheduler::Scheduler::run)
+      .def("run", &scheduler::Scheduler::run, py::call_guard<py::gil_scoped_release>())
       .def("stop", &scheduler::Scheduler::stop)
       .def("add_query", &scheduler::Scheduler::add_query)
       .def("cancel_query", &scheduler::Scheduler::cancel_query)

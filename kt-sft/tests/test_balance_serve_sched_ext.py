@@ -3,11 +3,15 @@ from __future__ import annotations
 import importlib
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
+import textwrap
+import time
 
 import pytest
 import torch
+import zmq
 
 import sched_ext
 from ktransformers.server.balance_serve.inference.model_runner import ModelRunner
@@ -21,6 +25,56 @@ def _test_backend() -> str:
 
 def _kt_sft_root() -> Path:
     return Path(__file__).resolve().parents[1]
+
+
+def _free_tcp_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _start_native_sched_rpc_server(port: int, cache_root: Path) -> subprocess.Popen[str]:
+    server_code = textwrap.dedent(
+        f"""
+        import argparse
+        import sched_ext
+        from ktransformers.server.balance_serve.sched_rpc import start_server
+
+        settings = sched_ext.Settings()
+        settings.model_name = "test-model"
+        settings.quant_type = "BF16"
+        settings.page_size = 4
+        settings.gpu_device_id = [0]
+        settings.gpu_memory_size = 1_000_000
+        settings.memory_utilization_percentage = 1.0
+        settings.max_batch_size = 4
+        settings.recommended_chunk_prefill_token_count = 2
+        settings.k_cache_on = True
+        settings.v_cache_on = True
+        settings.accelerator_backend = "mps"
+        settings.kvc2_root_path = {str(cache_root)!r}
+        settings.model_settings.layer_count = 2
+        settings.model_settings.num_k_heads = 2
+        settings.model_settings.k_head_dim = 4
+        settings.model_settings.bytes_per_kv_cache_element = 2
+        settings.total_kvcache_pages = 2
+        settings.auto_derive()
+
+        start_server(settings, argparse.Namespace(sched_port={port}))
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(_kt_sft_root())] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
+    env["PYTHONUNBUFFERED"] = "1"
+    return subprocess.Popen(
+        [sys.executable, "-c", server_code],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
 
 
 def _make_settings(tmp_path, backend: str | None = None, *, load_from_disk: bool = False, save_to_disk: bool = False):
@@ -160,3 +214,43 @@ def test_sched_ext_native_extension_when_expected():
         pytest.skip("native sched_ext import is not required for this test run")
 
     assert Path(sched_ext.__file__).suffix in {".so", ".pyd"}
+
+
+def test_sched_rpc_roundtrip_uses_native_apple_sched_ext(tmp_path):
+    if Path(sched_ext.__file__).suffix not in {".so", ".pyd"}:
+        pytest.skip("sched_ext python fallback is active in this environment")
+    if _test_backend() != "mps":
+        pytest.skip("Apple-native sched_ext roundtrip only runs on MPS")
+
+    port = _free_tcp_port()
+    server = _start_native_sched_rpc_server(port, tmp_path)
+    try:
+        time.sleep(1)
+        from ktransformers.server.balance_serve.sched_rpc import SchedulerClient
+
+        client = SchedulerClient(port)
+        client.socket.setsockopt(zmq.RCVTIMEO, 2_000)
+        client.socket.setsockopt(zmq.SNDTIMEO, 2_000)
+        client.socket.setsockopt(zmq.LINGER, 0)
+
+        query = sched_ext.QueryAdd()
+        query.query_token = [11, 12, 13]
+        query.query_length = 3
+        query.estimated_length = 6
+
+        query_id = client.add_query(query)
+        batch = client.update_last_batch([])
+        raw_context = client.get_inference_context_raw()
+        rebuilt_context = client.rebuild_inferece_context(raw_context)
+
+        assert batch.query_ids == [query_id]
+        assert batch.prefill_mini_batches == [(query_id, 0, 2)]
+        assert raw_context["status"] == "ok"
+        assert len(rebuilt_context.k_cache) == 1
+        assert len(rebuilt_context.v_cache) == 1
+        assert rebuilt_context.k_cache[0].device.type == "mps"
+        assert rebuilt_context.v_cache[0].device.type == "mps"
+        assert tuple(rebuilt_context.k_cache[0].shape) == (2, 2, 4, 2, 4)
+    finally:
+        server.kill()
+        server.wait()
