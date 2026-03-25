@@ -19,11 +19,23 @@ Copyright (c) 2024 by KVCache.AI, All Rights Reserved.
 import sys, os
 from typing import Any
 import torch
+from ktransformers.util.optional_extensions import (
+    get_cpuinfer_ext,
+    require_cpuinfer_ext,
+)
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "ktransformers_ext", "build"))
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "ktransformers_ext", "build", "Release"))
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "ktransformers_ext", "build", "Debug"))
-import cpuinfer_ext
 from ktransformers.server.config.config import Config
+
+cpuinfer_ext = get_cpuinfer_ext()
+
+
+def _require_cpuinfer_ext_module(feature: str):
+    global cpuinfer_ext
+    if cpuinfer_ext is None:
+        cpuinfer_ext = require_cpuinfer_ext(feature)
+    return cpuinfer_ext
 
 
 class CPUInferKVCache:
@@ -45,6 +57,7 @@ class CPUInferKVCache:
         max_batch_size: int = 4,
         max_block_num: int = 512,
     ):
+        cpuinfer_ext = _require_cpuinfer_ext_module("CPUInfer KV cache")
 
         if anchor_type == "FIXED":
             anchor_type = cpuinfer_ext.kvcache.AnchorType.FIXED
@@ -730,6 +743,7 @@ class CPUInfer:
     cur_backend_thread_num = 0
     
     def __init__(self, thread_num):
+        cpuinfer_ext = _require_cpuinfer_ext_module("CPUInfer runtime")
         if thread_num > CPUInfer.cur_backend_thread_num:
             CPUInfer.cur_backend_thread_num = thread_num
             del CPUInfer.cpuinfer

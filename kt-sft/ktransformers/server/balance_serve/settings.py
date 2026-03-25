@@ -12,6 +12,11 @@ import sched_ext
 from transformers import AutoConfig
 
 from ktransformers.models.configuration_qwen3_moe import Qwen3MoeConfig
+from ktransformers.util.runtime import get_device_type, resolve_runtime_device
+
+
+def _resolve_balance_backend(args):
+    return get_device_type(resolve_runtime_device(getattr(args, "device", "auto")))
 
 def create_sched_settings(args):
     default_sample_options = sched_ext.SampleOptions()
@@ -61,6 +66,7 @@ def create_sched_settings(args):
 
 
     settings.strategy_name = args.sched_strategy
+    settings.accelerator_backend = _resolve_balance_backend(args)
 
     settings.auto_derive()
     return settings
@@ -114,6 +120,7 @@ def create_sched_settings_qwen2moe(args):
 
 
     settings.strategy_name = args.sched_strategy
+    settings.accelerator_backend = _resolve_balance_backend(args)
 
     settings.auto_derive()
     return settings
@@ -168,10 +175,10 @@ def create_sched_settings_qwen3moe(args):
 
 
     settings.strategy_name = args.sched_strategy
+    settings.accelerator_backend = _resolve_balance_backend(args)
 
     settings.auto_derive()
     return settings
-
 
 
 

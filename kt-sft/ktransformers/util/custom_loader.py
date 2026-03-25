@@ -7,10 +7,8 @@ from typing import Sequence
 import os
 from enum import IntEnum
 import torch
-if not torch.xpu.is_available():
-    import KTransformersOps
 from safetensors import safe_open
-from ktransformers.ktransformers_ext.triton.fp8gemm import fp8_gemm, act_quant, weight_dequant
+from ktransformers.util.fp8 import dequantize_fp8_weight
 from ktransformers.util.custom_gguf import *
 from safetensors.torch import save_file
 from abc import ABC, abstractmethod
@@ -90,12 +88,14 @@ class SafeTensorLoader(ModelLoader):
             pass
         else:
             raise KeyError(f"Key {key} not found in Safetensor files")
+        return self._get_tensor(key).to(device)
+
+    def _get_tensor(self, key: str):
         file = self.tensor_file_map[key]
         f = self.file_handle_map.get(file)
         if f is None:
             raise FileNotFoundError(f"File {file} not found in Safetensor files")
-        tensor = f.get_tensor(key)
-        return tensor.to(device)
+        return f.get_tensor(key)
 
     def load_experts(self, key: str, device: str="cpu"):
         '''
@@ -227,7 +227,9 @@ class SafeTensorLoader(ModelLoader):
     
     def close_all_handles(self):
         for handle in self.file_handle_map.values():
-            handle.close()
+            close = getattr(handle, "close", None)
+            if callable(close):
+                close()
         self.file_handle_map.clear()
 
     def load_dequantized_tensor(self, key:str, device: str="cpu"):
@@ -237,15 +239,12 @@ class SafeTensorLoader(ModelLoader):
             key = translate_name_to_gguf(key)
         else:
             raise KeyError(f"Key {key} not found in Safetensor files")
-        file = self.tensor_file_map[key]
-        f = self.file_handle_map.get(file)
-        if f is None:
-            raise FileNotFoundError(f"File {file} not found in Safetensor files")
-        tensor = f.get_tensor(key).to(device)
+        tensor = self._get_tensor(key)
         if key.endswith(".weight"):
-            if key[:-7] + ".weight_scale_inv" in self.tensor_file_map:
-                weight_scale_inv = f.get_tensor(key[:-7] + ".weight_scale_inv").to(device)
-                tensor = weight_dequant(tensor, weight_scale_inv)
+            scale_name = key[:-7] + ".weight_scale_inv"
+            if scale_name in self.tensor_file_map:
+                weight_scale_inv = self._get_tensor(scale_name)
+                return dequantize_fp8_weight(tensor, weight_scale_inv, device=device)
         return tensor.to(device)
     
     def has_tensor(self, name: str):
@@ -257,7 +256,7 @@ class GGUFLoader(ModelLoader):
     tensor_file_map: dict # {tensor_name: tensor_file_path}
     gguf_file_meta: dict
     safetensor_loader: SafeTensorLoader
-    def __init__(self, gguf_path: str):
+    def __init__(self, gguf_path: str, apply_llama_qk_remap: bool = True):
         # Check dir exist
         if not os.path.exists(gguf_path):
             raise FileNotFoundError(f"GGUF dir not found: {gguf_path}")
@@ -272,6 +271,7 @@ class GGUFLoader(ModelLoader):
         self.file_data_map = {}
         self.gguf_file_meta = {}
         self.tensor_device_map = {}
+        self.apply_llama_qk_remap = apply_llama_qk_remap
 
 		# I know this is ugly, but I don't want to change the original code too much
         # TODO: merge gguf load and other loads.
@@ -423,7 +423,33 @@ class GGUFLoader(ModelLoader):
 
         return values
 
-    def load_gguf_tensor(self, name: str, device:str = "cpu", target_dtype = None)->torch.Tensor:
+    def _apply_llama_attention_remap(self, name: str, values: torch.Tensor) -> torch.Tensor:
+        if self.gguf_file_meta.get("general.architecture") != "llama":
+            return values
+
+        if "attn_q" in name:
+            n_head = self.gguf_file_meta["llama.attention.head_count"]
+            return (
+                values.reshape(n_head, values.shape[0] // n_head // 2, 2, *values.shape[1:])
+                .swapaxes(1, 2)
+                .reshape(values.shape)
+            )
+        if "attn_k" in name:
+            n_head = self.gguf_file_meta["llama.attention.head_count_kv"]
+            return (
+                values.reshape(n_head, values.shape[0] // n_head // 2, 2, *values.shape[1:])
+                .swapaxes(1, 2)
+                .reshape(values.shape)
+            )
+        return values
+
+    def load_gguf_tensor(
+        self,
+        name: str,
+        device: str = "cpu",
+        target_dtype = None,
+        apply_llama_qk_remap: bool | None = None,
+    )->torch.Tensor:
         name = translate_name_to_gguf(name)
         t = self.tensor_info[name]
         if target_dtype == None:
@@ -477,16 +503,10 @@ class GGUFLoader(ModelLoader):
             
 
         values = values.view(shape[::-1])
-        if "attn_q" in name and self.gguf_file_meta['general.architecture'] in ["llama"]:
-            n_head = self.gguf_file_meta['llama.attention.head_count']
-            values = (values.reshape(n_head, values.shape[0] // n_head // 2, 2, *values.shape[1:])
-            .swapaxes(1, 2)
-            .reshape(values.shape))
-        elif "attn_k" in name and self.gguf_file_meta['general.architecture'] in ["llama"]:
-            n_head = self.gguf_file_meta['llama.attention.head_count_kv'] 
-            values = (values.reshape(n_head, values.shape[0] // n_head // 2, 2, *values.shape[1:])
-            .swapaxes(1, 2)
-            .reshape(values.shape))
+        if apply_llama_qk_remap is None:
+            apply_llama_qk_remap = self.apply_llama_qk_remap
+        if apply_llama_qk_remap:
+            values = self._apply_llama_attention_remap(name, values)
         return values
     def has_tensor(self, name: str):
         name = translate_name_to_gguf(name)

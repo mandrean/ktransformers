@@ -1,0 +1,172 @@
+name: PR Apple Native Acceleration
+
+on:
+  pull_request:
+    branches:
+      - main
+      - develop
+    types: [synchronize, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-apple-native-acceleration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      apple_native: ${{ steps.filter.outputs.apple_native }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Fail if the PR does not have the 'run-ci' label
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'run-ci')
+        run: |
+          echo "This pull request does not have the 'run-ci' label. Failing the workflow."
+          exit 1
+
+      - name: Fail if the PR is a draft
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
+        run: |
+          echo "This pull request is a draft. Failing the workflow."
+          exit 1
+
+      - name: Detect file changes
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            apple_native:
+              - "kt-sft/ktransformers/util/apple_accel.py"
+              - "kt-sft/ktransformers/util/fp8.py"
+              - "kt-sft/ktransformers/util/custom_loader.py"
+              - "kt-sft/ktransformers/util/weight_loader.py"
+              - "kt-sft/ktransformers/operators/linear.py"
+              - "kt-sft/ktransformers/operators/experts.py"
+              - "kt-sft/ktransformers/operators/flashinfer_wrapper.py"
+              - "kt-sft/ktransformers/optimize/optimize_rules/mps/**"
+              - "kt-sft/benchmarks/apple_native_acceleration.py"
+              - "kt-sft/tests/test_fp8_safetensor_dequant.py"
+              - "kt-sft/tests/test_apple_acceleration.py"
+              - "kt-sft/setup.py"
+              - ".github/workflows/apple-native-acceleration.yml"
+
+  apple-native-linux:
+    needs: [check-changes]
+    if: always() && !failure() && !cancelled() &&
+      (needs.check-changes.outputs.apple_native == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: ${{ github.workspace }}/kt-sft
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pytest torch safetensors psutil torchviz packaging tqdm pyyaml "transformers==4.51.3"
+
+      - name: Run Apple acceleration correctness tests
+        run: |
+          pytest kt-sft/tests/test_fp8_safetensor_dequant.py kt-sft/tests/test_apple_acceleration.py -q
+
+  apple-native-macos:
+    needs: [check-changes]
+    if: always() && !failure() && !cancelled() &&
+      (needs.check-changes.outputs.apple_native == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: macos-15
+    env:
+      PYTHONPATH: ${{ github.workspace }}/kt-sft
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Log runner details
+        run: |
+          uname -m
+          sw_vers
+          python - <<'PY'
+          import platform
+          print(platform.platform())
+          print(platform.python_version())
+          PY
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pytest torch safetensors psutil torchviz packaging tqdm pyyaml "transformers==4.51.3" mlx
+
+      - name: Run Apple acceleration correctness tests
+        run: |
+          pytest kt-sft/tests/test_fp8_safetensor_dequant.py kt-sft/tests/test_apple_acceleration.py -q
+
+  apple-native-benchmarks:
+    needs: [check-changes]
+    if: github.event_name == 'workflow_dispatch' &&
+      always() && !failure() && !cancelled()
+    runs-on: macos-15
+    env:
+      PYTHONPATH: ${{ github.workspace }}/kt-sft
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy torch safetensors psutil torchviz packaging tqdm pyyaml "transformers==4.51.3" mlx
+
+      - name: Run Apple benchmark suite
+        run: |
+          python kt-sft/benchmarks/apple_native_acceleration.py --output-dir artifacts/apple-native-acceleration
+
+      - name: Upload benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-native-acceleration
+          path: artifacts/apple-native-acceleration
+
+  pr-test-apple-native-finish:
+    needs:
+      - check-changes
+      - apple-native-linux
+      - apple-native-macos
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check all dependent job statuses
+        run: |
+          json_needs='${{ toJson(needs) }}'
+          job_names=$(echo "$json_needs" | jq -r 'keys_unsorted[]')
+
+          for job in $job_names; do
+            result=$(echo "$json_needs" | jq -r --arg j "$job" '.[$j].result')
+            echo "$job: $result"
+            if [[ "$result" == "failure" || "$result" == "cancelled" ]]; then
+              echo "The above jobs failed."
+              exit 1
+            fi
+          done
+
+          echo "All jobs completed successfully"

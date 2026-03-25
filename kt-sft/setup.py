@@ -51,6 +51,12 @@ def _load_pyproject_deps():
     return list(data.get("project", {}).get("dependencies", []) or [])
 
 KTRANSFORMERS_BUILD_XPU = torch.xpu.is_available()
+KTRANSFORMERS_BUILD_MPS = (
+    sys.platform == "darwin"
+    and platform.machine() == "arm64"
+    and getattr(getattr(torch, "backends", None), "mps", None) is not None
+    and torch.backends.mps.is_built()
+)
 
 # 检测 DEV_BACKEND 环境变量
 dev_backend = os.environ.get("DEV_BACKEND", "").lower()
@@ -81,8 +87,31 @@ _tlow = f"{_tver.major}.{_tver.minor}"
 _thigh = f"{_tver.major}.{_tver.minor + 1}"
 TORCH_RANGE = f"torch>={_tlow},<{_thigh}"
 install_requires_pinned = _strip_req(combined_deps, "torch") + [TORCH_RANGE]
+extras_require = {
+    "apple-mlx": ["mlx"],
+}
 
 with_balance = os.environ.get("USE_BALANCE_SERVE", "0") == "1"
+force_balance_native = os.environ.get("KTRANSFORMERS_FORCE_BALANCE_NATIVE", "0") == "1"
+
+
+def balance_serve_native_deps_available() -> bool:
+    balance_root = Path("csrc") / "balance_serve"
+    required_paths = [
+        balance_root,
+        Path("third_party") / "pybind11",
+        Path("third_party") / "prometheus-cpp",
+        Path("third_party") / "xxHash",
+        Path("third_party") / "PhotonLibOS",
+    ]
+    missing = [str(path) for path in required_paths if not path.exists()]
+    if missing:
+        print(
+            "balance_serve native build dependencies missing, using python sched_ext fallback:",
+            ", ".join(missing),
+        )
+        return False
+    return True
 
 class CpuInstructInfo:
     CPU_INSTRUCT = os.getenv("CPU_INSTRUCT", "NATIVE")
@@ -198,6 +227,11 @@ class VersionInfo:
             return f'linux_{platform.uname().machine}'
         elif sys.platform == "win32":
             return "win_amd64"
+        elif sys.platform == "darwin":
+            mac_version = platform.mac_ver()[0].split(".")
+            major = mac_version[0] if mac_version and mac_version[0] else "11"
+            minor = mac_version[1] if len(mac_version) > 1 else "0"
+            return f"macosx_{major}_{minor}_{platform.uname().machine}"
         else:
             raise ValueError("Unsupported platform: {}".format(sys.platform))
 
@@ -239,6 +273,8 @@ class VersionInfo:
                 return 'avx2'
             raise ValueError(
                 "Unsupported cpu Instructions: {}".format(str(CPUFeature)))
+        elif sys.platform == "darwin":
+            return "native"
         else:
             raise ValueError("Unsupported platform: {}".format(sys.platform))
 
@@ -269,8 +305,10 @@ class VersionInfo:
             backend_version = f"rocm{self.get_rocm_bare_metal_version(ROCM_HOME)}"
         elif torch.xpu.is_available():
             backend_version = f"xpu"
+        elif KTRANSFORMERS_BUILD_MPS:
+            backend_version = "mps"
         else:
-            raise ValueError("Unsupported backend: CUDA_HOME MUSA_HOME ROCM_HOME all not set and XPU is not available.")
+            raise ValueError("Unsupported backend: CUDA_HOME MUSA_HOME ROCM_HOME are not set and neither XPU nor MPS is available.")
         package_version = f"{flash_version}+{backend_version}torch{torch_version}{cpu_instruct}"
         if full_version:
             return package_version
@@ -541,8 +579,17 @@ class CMakeBuild(BuildExtension):
             cmake_args += ["-DKTRANSFORMERS_USE_ROCM=ON"]
         elif KTRANSFORMERS_BUILD_XPU:
             cmake_args += ["-DKTRANSFORMERS_USE_XPU=ON", "-DKTRANSFORMERS_USE_CUDA=OFF"]
+        elif KTRANSFORMERS_BUILD_MPS:
+            cmake_args += ["-DKTRANSFORMERS_USE_CUDA=OFF", "-DKTRANSFORMERS_USE_MPS=ON"]
         else:
-            raise ValueError("Unsupported backend: CUDA_HOME, MUSA_HOME, and ROCM_HOME are not set and XPU is not available.")
+            raise ValueError("Unsupported backend: CUDA_HOME, MUSA_HOME, and ROCM_HOME are not set and neither XPU nor MPS is available.")
+        if with_balance:
+            backend_name = "cuda"
+            if KTRANSFORMERS_BUILD_MPS:
+                backend_name = "mps"
+            elif KTRANSFORMERS_BUILD_XPU:
+                backend_name = "xpu"
+            cmake_args += [f"-DKTRANSFORMERS_BALANCE_BACKEND={backend_name}"]
         
         cmake_args = get_cmake_abi_args(cmake_args)
         # log cmake_args
@@ -666,15 +713,19 @@ elif MUSA_HOME is not None:
             ]
         }
     )
-elif torch.xpu.is_available(): #XPUExtension is not available now.
+elif KTRANSFORMERS_BUILD_XPU or KTRANSFORMERS_BUILD_MPS: # XPUExtension is not available now.
     ops_module = None
 else:
-    raise ValueError("Unsupported backend: CUDA_HOME ROCM_HOME MUSA_HOME are not set and XPU is not available.")
+    raise ValueError("Unsupported backend: CUDA_HOME ROCM_HOME MUSA_HOME are not set and neither XPU nor MPS is available.")
 
-if not torch.xpu.is_available():
-    ext_modules = [
-        CMakeExtension("cpuinfer_ext", os.fspath(Path("").resolve() / "csrc" / "ktransformers_ext")),
-        ops_module,
+ext_modules = [
+    CMakeExtension("cpuinfer_ext", os.fspath(Path("").resolve() / "csrc" / "ktransformers_ext")),
+]
+py_modules = ["sched_ext"] if (with_balance and Path("sched_ext.py").exists()) else []
+
+if not (KTRANSFORMERS_BUILD_XPU or KTRANSFORMERS_BUILD_MPS):
+    ext_modules.append(ops_module)
+    ext_modules.append(
         CUDAExtension(
             'vLLMMarlin', [
                 'csrc/custom_marlin/binding.cpp',
@@ -686,21 +737,25 @@ if not torch.xpu.is_available():
                 'nvcc': ['-O3', '-Xcompiler', '-fPIC'],
             },
         )
-    ]
-    if with_balance:
+    )
+if with_balance:
+    native_balance_ready = balance_serve_native_deps_available()
+    if native_balance_ready:
         print("using balance_serve")
         ext_modules.append(
             CMakeExtension("balance_serve", os.fspath(Path("").resolve()/ "csrc"/ "balance_serve"))
         )
-else:
-    ext_modules = [
-        CMakeExtension("cpuinfer_ext", os.fspath(Path("").resolve() / "csrc" / "ktransformers_ext")),
-    ]
+    elif force_balance_native:
+        raise RuntimeError("KTRANSFORMERS_FORCE_BALANCE_NATIVE=1 was set, but native balance_serve build dependencies are missing.")
+    else:
+        print("using python sched_ext fallback for balance_serve")
 
 setup(
     name=VersionInfo.PACKAGE_NAME,
     version=VersionInfo().get_package_version(),
     install_requires=install_requires_pinned,
+    extras_require=extras_require,
     cmdclass={"bdist_wheel":BuildWheelsCommand ,"build_ext": CMakeBuild},
-    ext_modules=ext_modules
+    ext_modules=ext_modules,
+    py_modules=py_modules,
 )

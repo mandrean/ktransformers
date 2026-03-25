@@ -6,12 +6,15 @@ Author       : Boxin Zhang, Azure-Tang
 Version      : 0.1.0
 Copyright (c) 2024 by KVCache.AI, All Rights Reserved. 
 '''
-import torch
-from torch import nn
 import itertools
+import random
 import time
 import enum
 from typing import Any, List, Optional, Set
+
+import numpy as np
+import torch
+from torch import nn
 from transformers import (
     LogitsProcessorList,
     TemperatureLogitsWarper,
@@ -28,6 +31,14 @@ from ktransformers.util.custom_loader import ModelLoaderFactory, ModelLoader, Sa
 from ktransformers.operators import base_operator
 from ktransformers.models.custom_cache import StaticCache
 from ktransformers.util.cuda_graph_runner import CUDAGraphRunner
+from ktransformers.util.runtime import (
+    device_supports_cuda_graph,
+    normalize_torch_device,
+    resolve_runtime_device,
+    set_runtime_device,
+    synchronize_runtime_device,
+)
+from ktransformers.util.embedding_runtime import embed_model_input_ids
 from ktransformers.util.textstream import TextStreamer
 from ktransformers.util.globals import GLOBAL_CONFIG
 if not torch.xpu.is_available():
@@ -94,6 +105,189 @@ class SilentCaptureStreamer(TextStreamer):
 
 warm_uped = False
 
+
+def configure_deterministic_smoke_generation(model, deterministic_smoke: bool = False, seed: int = 0):
+    if not hasattr(model, "generation_config") or model.generation_config is None:
+        return None
+
+    generation_config = model.generation_config
+    if not deterministic_smoke:
+        return generation_config
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.use_deterministic_algorithms(True, warn_only=True)
+
+    generation_config.do_sample = False
+    generation_config.temperature = 1.0
+    generation_config.top_p = 1.0
+    generation_config.top_k = 0
+    return generation_config
+
+
+def prepare_model_generation_config(model):
+    default_do_sample = getattr(getattr(model, "generation_config", None), "do_sample", True)
+    generation_config, model_kwargs = model._prepare_generation_config(
+        None, do_sample=default_do_sample
+    )
+    return generation_config, model_kwargs
+
+
+def _select_next_token_from_logits(
+    logits: torch.Tensor,
+    generation_config,
+    logits_warper,
+    inputs: torch.Tensor,
+):
+    next_token_scores = logits_warper(inputs, logits[:, -1, :])
+    if generation_config.do_sample:
+        probs = nn.functional.softmax(next_token_scores, dim=-1)
+        next_token = torch.multinomial(probs, num_samples=1).squeeze(1)
+    else:
+        next_token = torch.argmax(next_token_scores, dim=-1)
+    return next_token
+
+
+def _extract_topk_from_logits(
+    logits: torch.Tensor,
+    tokenizer,
+    top_k: int = 5,
+):
+    logits_2d = logits[:, -1, :] if logits.dim() == 3 else logits
+    k = min(top_k, logits_2d.shape[-1])
+    values, indices = torch.topk(logits_2d, k=k, dim=-1)
+    token_ids = indices[0].tolist()
+    tokens = [tokenizer.decode([token_id]) for token_id in token_ids]
+    return {
+        "values": values[0].detach().cpu(),
+        "token_ids": token_ids,
+        "tokens": tokens,
+    }
+
+
+def inspect_generation_logits(
+    model,
+    tokenizer,
+    inputs,
+    max_new_tokens: int = 2,
+    use_cuda_graph: bool = False,
+    mode: str = "normal",
+    chunk_size: int = 16384,
+    top_k: int = 5,
+):
+    torch._dynamo.config.suppress_errors = True
+    batch_size, seq_length = inputs.shape
+    device_map = model.gguf_loader.tensor_device_map
+    torch_device = normalize_torch_device(get_device('model.layers.0.self_attn', device_map))
+    use_cuda_graph = use_cuda_graph and device_supports_cuda_graph(torch_device)
+    inputs = inputs.to(torch_device)
+    all_cuda_device = get_all_used_cuda_device(device_map)
+
+    def decode_logits(cur_token, position_ids, cache_position, past_key_values):
+        set_runtime_device(torch_device)
+        inputs_embeds = embed_model_input_ids(
+            model, cur_token, output_device=torch_device
+        )
+        logits = model(
+            inputs_embeds=inputs_embeds,
+            position_ids=position_ids,
+            cache_position=cache_position,
+            past_key_values=past_key_values,
+            return_dict=False,
+            use_cache=True,
+        )[0]
+        if past_key_values is not None and isinstance(past_key_values, StaticCache):
+            past_key_values.change_seq_length(1)
+        sync_all_device(all_cuda_device)
+        return logits
+
+    def chunk_prefill(prefill_inputs, cache_position, past_key_values):
+        output_device = None if mode == "long_context" else torch_device
+        inputs_embeds = embed_model_input_ids(
+            model, prefill_inputs, output_device=output_device
+        )
+        logits = model(
+            inputs_embeds=inputs_embeds,
+            cache_position=cache_position,
+            past_key_values=past_key_values,
+            return_dict=False,
+            use_cache=True,
+        )[0]
+        return logits[:, -1:, :].clone().to(torch_device)
+
+    set_runtime_device(torch_device)
+    with torch.no_grad():
+        if torch.xpu.is_available():
+            from ipex_llm.transformers.kv import DynamicUnbalancedFp8Cache, DynamicNormalCache
+            if model.config.architectures[0] in ["DeepseekV3ForCausalLM", "DeepseekV2ForCausalLM"]:
+                past_key_values = DynamicUnbalancedFp8Cache.from_legacy_cache(None)
+            else:
+                past_key_values = DynamicNormalCache.from_legacy_cache(None)
+        elif mode != "long_context":
+            past_key_values = StaticCache(
+                config=model.config,
+                max_batch_size=1,
+                max_cache_len=seq_length + max_new_tokens,
+                device=device_map,
+                dtype=model.dtype,
+            )
+        else:
+            past_key_values = None
+
+        generation_config, _ = prepare_model_generation_config(model)
+        logits_warper = tf_logits_warper(generation_config)
+
+        cache_position = torch.arange(seq_length, device=torch_device, dtype=torch.int32)
+        chunk_start = 0
+        prefill_logits = None
+        while chunk_start < seq_length:
+            chunk_end = min(chunk_start + chunk_size, seq_length)
+            if past_key_values is not None:
+                past_key_values.cur_idx = cache_position[chunk_start:chunk_end]
+            prefill_logits = chunk_prefill(
+                inputs[:, chunk_start:chunk_end],
+                cache_position[chunk_start:chunk_end],
+                past_key_values,
+            )
+            chunk_start += chunk_size
+
+        if prefill_logits is None:
+            raise RuntimeError("Failed to produce prefill logits")
+
+        prefill_next_token = _select_next_token_from_logits(
+            prefill_logits, generation_config, logits_warper, inputs
+        )
+
+        results = {
+            "prefill_logits": prefill_logits.detach().cpu(),
+            "prefill_topk": _extract_topk_from_logits(prefill_logits, tokenizer, top_k=top_k),
+            "prefill_next_token_id": int(prefill_next_token[0].item()),
+            "prefill_next_token": tokenizer.decode([int(prefill_next_token[0].item())]),
+        }
+
+        if max_new_tokens < 2:
+            return results
+
+        inputs = torch.cat((inputs, prefill_next_token.unsqueeze(0)), dim=-1)
+        cache_position = torch.tensor([seq_length], device=torch_device, dtype=torch.int32)
+        position_ids = cache_position.unsqueeze(0)
+        decode_step_logits = decode_logits(
+            prefill_next_token.unsqueeze(0), position_ids, cache_position, past_key_values
+        )
+        decode_next_token = _select_next_token_from_logits(
+            decode_step_logits, generation_config, logits_warper, inputs
+        )
+        results.update(
+            {
+                "decode_logits": decode_step_logits.detach().cpu(),
+                "decode_topk": _extract_topk_from_logits(decode_step_logits, tokenizer, top_k=top_k),
+                "decode_next_token_id": int(decode_next_token[0].item()),
+                "decode_next_token": tokenizer.decode([int(decode_next_token[0].item())]),
+            }
+        )
+        return results
+
 def get_free_ports(n: int, continue_prot: list):
     sockets = []
     ports = []
@@ -151,7 +345,7 @@ def get_device(gguf_module_key:str, device_map:dict):
     elif gguf_module_key.replace("model.layers", "blk") in device_map:
         return device_map[gguf_module_key.replace("model.layer", "blk")]["generate_device"]
     else:
-        return "cuda"
+        return resolve_runtime_device("auto")
 
 def get_all_used_cuda_device(device_map:dict):
     all_device_list = set()
@@ -253,14 +447,7 @@ def load_cur_state_dict(module: nn.Module, gguf_loader: ModelLoader, prefix: str
 
 def sync_all_device(all_device_list):
     for device in all_device_list:
-        if "cuda" in device.lower():
-            torch.cuda.synchronize(device)
-        elif "xpu" in device.lower():
-            torch.xpu.synchronize(device)
-        else:
-            raise RuntimeError("The device {} is not available".format(device))
-
-torch_device_mapping ={"cuda": "cuda:0", "xpu": "xpu:0"}
+        synchronize_runtime_device(device)
 
 def xpu_fp16_model(config):
     # This function is to check if we run this model on XPU with FP16 dtype
@@ -349,9 +536,8 @@ def prefill_and_generate(model, tokenizer, inputs, max_new_tokens=10000, use_cud
     torch._dynamo.config.suppress_errors = True
     batch_size, seq_length = inputs.shape
     device_map = model.gguf_loader.tensor_device_map
-    torch_device = get_device('model.layers.0.self_attn', device_map)
-    # torch_device = "cuda:0" if torch_device == "cuda" else torch_device
-    torch_device = torch_device_mapping[torch_device] if torch_device in torch_device_mapping else torch_device
+    torch_device = normalize_torch_device(get_device('model.layers.0.self_attn', device_map))
+    use_cuda_graph = use_cuda_graph and device_supports_cuda_graph(torch_device)
     inputs = inputs.to(torch_device)
     all_cuda_device = get_all_used_cuda_device(device_map)
 
@@ -363,15 +549,10 @@ def prefill_and_generate(model, tokenizer, inputs, max_new_tokens=10000, use_cud
         if use_cuda_graph:
             logits = cuda_graph_runner(cur_token, position_ids, cache_position)
         else:
-            # custom_stream = torch.cuda.Stream()
-            if torch.cuda.is_available():
-                torch.cuda.set_device(torch_device)
-            elif torch.xpu.is_available():
-                torch.xpu.set_device(torch_device)
-            else:
-                raise RuntimeError(f"The device: {torch_device} is not available")
-            inputs_embeds = model.model.embed_tokens(cur_token.to("cpu")).to(torch_device)
-            # with torch.cuda.stream(custom_stream):
+            set_runtime_device(torch_device)
+            inputs_embeds = embed_model_input_ids(
+                model, cur_token, output_device=torch_device
+            )
             logits=model(inputs_embeds=inputs_embeds,
                         position_ids=position_ids,
                         cache_position=cache_position,
@@ -381,21 +562,16 @@ def prefill_and_generate(model, tokenizer, inputs, max_new_tokens=10000, use_cud
             past_key_values.change_seq_length(1)
         sync_all_device(all_cuda_device)
         # print(logits)
-        next_token_scores = logits_warper(inputs, logits[:, -1, :])
-        if generation_config.do_sample:
-            probs = nn.functional.softmax(next_token_scores, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1).squeeze(1)
-        else:
-            next_token = torch.argmax(next_token_scores, dim=-1)
-        return next_token
+        return _select_next_token_from_logits(
+            logits, generation_config, logits_warper, inputs
+        )
     
     # TODO: use CUDA Graph for chunk prefill, may get small improvement
     def chunk_prefill(inputs, cache_position, past_key_values):
-        if mode == "long_context":
-            inputs_embeds = model.model.embed_tokens(inputs.to("cpu"))
-        else:
-            print(f"torch_device:{torch_device}")
-            inputs_embeds = model.model.embed_tokens(inputs.to("cpu")).to(torch_device)
+        output_device = None if mode == "long_context" else torch_device
+        inputs_embeds = embed_model_input_ids(
+            model, inputs, output_device=output_device
+        )
         if use_flashinfer_mla:
             MLAWrapperSingleton.update_buffer(past_key_values.max_pages)
             MLAWrapperSingleton.need_plan_all()
@@ -406,12 +582,7 @@ def prefill_and_generate(model, tokenizer, inputs, max_new_tokens=10000, use_cud
         
         return logits
     
-    if torch.cuda.is_available():
-        torch.cuda.set_device(torch_device)
-    elif torch.xpu.is_available():
-        torch.xpu.set_device(torch_device)
-    else:
-        raise RuntimeError(f"The device: {torch_device} is not available")
+    set_runtime_device(torch_device)
     with torch.no_grad():
         
         stream = TextStreamer(tokenizer)
@@ -428,11 +599,7 @@ def prefill_and_generate(model, tokenizer, inputs, max_new_tokens=10000, use_cud
         else:
             past_key_values = None
         
-        generation_config, model_kwargs = model._prepare_generation_config(
-            None, do_sample=True
-            # change this to modify generate config
-            #top_k=5, top_p=0.85, temperature=0.1
-        )
+        generation_config, model_kwargs = prepare_model_generation_config(model)
 
         logits_warper = tf_logits_warper(generation_config)
 
@@ -451,12 +618,9 @@ def prefill_and_generate(model, tokenizer, inputs, max_new_tokens=10000, use_cud
             logits = chunk_prefill(inputs[:, chunk_start:chunk_end], cache_position[chunk_start:chunk_end], past_key_values)
             chunk_start += chunk_size
 
-        next_token_scores = logits_warper(inputs, logits[:, -1, :])
-        if generation_config.do_sample:
-            probs = nn.functional.softmax(next_token_scores, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1).squeeze(1)
-        else:
-            next_token = torch.argmax(next_token_scores, dim=-1)
+        next_token = _select_next_token_from_logits(
+            logits, generation_config, logits_warper, inputs
+        )
             
         # decoded_first = tokenizer.decode(next_token)
         # print(f"\n[DEBUG] first token id={next_token.item()} decoded='{decoded_first}'\n")
@@ -540,8 +704,8 @@ def prefill_and_generate_capture(
     torch._dynamo.config.suppress_errors = True
     batch_size, seq_length = inputs.shape
     device_map = model.gguf_loader.tensor_device_map
-    torch_device = get_device('model.layers.0.self_attn', device_map)
-    torch_device = torch_device_mapping.get(torch_device, torch_device)
+    torch_device = normalize_torch_device(get_device('model.layers.0.self_attn', device_map))
+    use_cuda_graph = use_cuda_graph and device_supports_cuda_graph(torch_device)
     inputs = inputs.to(torch_device)
     all_cuda_device = get_all_used_cuda_device(device_map)
     tokens = []
@@ -552,15 +716,10 @@ def prefill_and_generate_capture(
         if use_cuda_graph:
             logits = cuda_graph_runner(cur_token, position_ids, cache_position)
         else:
-            # custom_stream = torch.cuda.Stream()
-            if torch.cuda.is_available():
-                torch.cuda.set_device(torch_device)
-            elif torch.xpu.is_available():
-                torch.xpu.set_device(torch_device)
-            else:
-                raise RuntimeError(f"The device: {torch_device} is not available")
-            inputs_embeds = model.model.embed_tokens(cur_token.to("cpu")).to(torch_device)
-            # with torch.cuda.stream(custom_stream):
+            set_runtime_device(torch_device)
+            inputs_embeds = embed_model_input_ids(
+                model, cur_token, output_device=torch_device
+            )
             logits=model(inputs_embeds=inputs_embeds,
                         position_ids=position_ids,
                         cache_position=cache_position,
@@ -570,20 +729,16 @@ def prefill_and_generate_capture(
             past_key_values.change_seq_length(1)
         sync_all_device(all_cuda_device)
         # print(logits)
-        next_token_scores = logits_warper(inputs, logits[:, -1, :])
-        if generation_config.do_sample:
-            probs = nn.functional.softmax(next_token_scores, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1).squeeze(1)
-        else:
-            next_token = torch.argmax(next_token_scores, dim=-1)
-        return next_token
+        return _select_next_token_from_logits(
+            logits, generation_config, logits_warper, inputs
+        )
     
     # TODO: use CUDA Graph for chunk prefill, may get small improvement
     def chunk_prefill(inputs, cache_position, past_key_values):
-        if mode == "long_context":
-            inputs_embeds = model.model.embed_tokens(inputs.to("cpu"))
-        else:
-            inputs_embeds = model.model.embed_tokens(inputs.to("cpu")).to(torch_device)
+        output_device = None if mode == "long_context" else torch_device
+        inputs_embeds = embed_model_input_ids(
+            model, inputs, output_device=output_device
+        )
         if use_flashinfer_mla:
             MLAWrapperSingleton.update_buffer(past_key_values.max_pages)
             MLAWrapperSingleton.need_plan_all()
@@ -594,12 +749,7 @@ def prefill_and_generate_capture(
         
         return logits
 
-    if torch.cuda.is_available():
-        torch.cuda.set_device(torch_device)
-    elif torch.xpu.is_available():
-        torch.xpu.set_device(torch_device)
-    else:
-        raise RuntimeError(f"The device: {torch_device} is not available")
+    set_runtime_device(torch_device)
 
     with torch.no_grad():
         stream = SilentCaptureStreamer(tokenizer)
@@ -617,11 +767,7 @@ def prefill_and_generate_capture(
         else:
             past_key_values = None
         
-        generation_config, model_kwargs = model._prepare_generation_config(
-            None, do_sample=True
-            # change this to modify generate config
-            #top_k=5, top_p=0.85, temperature=0.1
-        )
+        generation_config, model_kwargs = prepare_model_generation_config(model)
 
         logits_warper = tf_logits_warper(generation_config)
 
@@ -640,12 +786,9 @@ def prefill_and_generate_capture(
             logits = chunk_prefill(inputs[:, chunk_start:chunk_end], cache_position[chunk_start:chunk_end], past_key_values)
             chunk_start += chunk_size
 
-        next_token_scores = logits_warper(inputs, logits[:, -1, :])
-        if generation_config.do_sample:
-            probs = nn.functional.softmax(next_token_scores, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1).squeeze(1)
-        else:
-            next_token = torch.argmax(next_token_scores, dim=-1)
+        next_token = _select_next_token_from_logits(
+            logits, generation_config, logits_warper, inputs
+        )
             
         # decoded_first = tokenizer.decode(next_token)
         # print(f"\n[DEBUG] first token id={next_token.item()} decoded='{decoded_first}'\n")

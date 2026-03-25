@@ -13,8 +13,20 @@ from ktransformers.server.config.log import logger
 from ktransformers.optimize.optimize import optimize_and_load_gguf
 from ktransformers.models.custom_cache import StaticCache
 from ktransformers.util.cuda_graph_runner import CUDAGraphRunner
-from ktransformers.local_chat import custom_models, default_optimize_rules
+from ktransformers.util.model_runtime import (
+    custom_models,
+    prepare_model_runtime,
+    resolve_default_optimize_rule,
+)
+from ktransformers.util.runtime import (
+    device_supports_cuda_graph,
+    normalize_torch_device,
+    resolve_runtime_device,
+    set_runtime_device,
+    synchronize_runtime_device,
+)
 from ktransformers.util.utils import get_device
+from ktransformers.util.embedding_runtime import embed_model_input_ids
 from typing import Optional
 from ktransformers.operators.flashinfer_wrapper import flashinfer_enabled, MLAWrapperSingleton
 from ktransformers.server.schemas.endpoints.chat import RawUsage
@@ -29,8 +41,12 @@ class KTransformersThreadContext(TransformersThreadContext):
 class KTransformersInterface(TransformersInterface):
     def __init__(self, args: ConfigArgs = default_args):
         self.args = args
+        self.resolved_device = resolve_runtime_device(args.device or "auto")
+        self.args.device = self.resolved_device
+        if not device_supports_cuda_graph(self.resolved_device):
+            self.args.use_cuda_graph = False
         torch.set_grad_enabled(False)
-        self.tokenizer = AutoTokenizer.from_pretrained(args.model_dir, device=args.device, trust_remote_code=args.trust_remote_code)
+        self.tokenizer = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=args.trust_remote_code)
         config = AutoConfig.from_pretrained(args.model_dir, trust_remote_code=args.trust_remote_code)
         try:
             generation_config = GenerationConfig.from_pretrained(args.model_dir)
@@ -42,14 +58,14 @@ class KTransformersInterface(TransformersInterface):
                 do_sample=True
             )
         
-        torch.set_default_dtype(config.torch_dtype)
-        if config.architectures[0] == "Qwen2MoeForCausalLM":
-            config._attn_implementation = "flash_attention_2"
+        torch.set_default_dtype(prepare_model_runtime(config, self.resolved_device))
 
         with torch.device("meta"):
             self.model = custom_models[config.architectures[0]](config)
-        if default_args.optimize_config_path is None:
-            optimize_config_path = default_optimize_rules[config.architectures[0]]
+        if args.optimize_config_path is None:
+            optimize_config_path = resolve_default_optimize_rule(
+                config.architectures[0], self.resolved_device
+            )
         else:
             optimize_config_path = args.optimize_config_path
 
@@ -61,7 +77,13 @@ class KTransformersInterface(TransformersInterface):
                 "please input the path of your gguf file(gguf file in the dir containing input gguf file must all"
                 " belong to current model):"
             )
-        optimize_and_load_gguf(self.model, optimize_config_path, gguf_path, config)
+        optimize_and_load_gguf(
+            self.model,
+            optimize_config_path,
+            gguf_path,
+            config,
+            default_device=self.resolved_device,
+        )
         self.model.generation_config = generation_config
         self.device_map = self.model.gguf_loader.tensor_device_map
         # logger.info(f"{args.model_name} loaded from {args.model_dir} to {self.device_map}")
@@ -85,8 +107,8 @@ class KTransformersInterface(TransformersInterface):
 
         device_map = self.model.gguf_loader.tensor_device_map
         torch_device = get_device("blk.0.self_attn", device_map)
-        torch_device = "cuda:0" if torch_device == "cuda" else torch_device
-        torch.cuda.set_device(torch_device)
+        torch_device = normalize_torch_device(torch_device)
+        set_runtime_device(torch_device)
         if warm_uped and self.args.use_cuda_graph:
             if not hasattr(self, "cuda_graph_runner"):
                 self.cuda_graph_runner = CUDAGraphRunner()
@@ -106,7 +128,7 @@ class KTransformersInterface(TransformersInterface):
                     self.current_ids, self.active_cache_position.unsqueeze(0), self.active_cache_position
                 )
                 self.cache.change_seq_length(1)
-                torch.cuda.synchronize()
+                synchronize_runtime_device(torch_device)
                 logits = logits[0, -1, :]
                 return self.logits_to_token(logits)
         
@@ -143,8 +165,10 @@ class KTransformersInterface(TransformersInterface):
             self.seq_length = input_ids_length
             return
         logger.debug(f"input_ids: {input_ids.shape}")
-        device = self.device_map.get("blk.0.self_attn", {}).get("generate_device", "cuda:0")
-        device = "cuda:0" if device == "cuda" else device
+        device = self.device_map.get("blk.0.self_attn", {}).get(
+            "generate_device", self.resolved_device
+        )
+        device = normalize_torch_device(device)
 
         if is_new:
             self.ever_generated_ids.clear()
@@ -196,13 +220,12 @@ class KTransformersInterface(TransformersInterface):
         cache_position = torch.arange(former_seq_length, self.seq_length, device=device)
         self.generated_ids[:, cache_position] = input_ids.to(self.args.device).to(torch.int)
 
-        if not (type(self) is TransformersInterface):
-            input_ids = input_ids.to("cpu")
-        
         def chunk_prefill(input_ids, cache_position):
-            inputs_embeds = self.model.model.embed_tokens(input_ids).to(device)
-            torch.cuda.set_device(device)
-            if flashinfer_enabled:
+            inputs_embeds = embed_model_input_ids(
+                self.model, input_ids, output_device=device
+            )
+            set_runtime_device(device)
+            if flashinfer_enabled and device.startswith("cuda"):
                 MLAWrapperSingleton.need_plan_all()
             if self.use_static_cache:
                 logits = self.model(
@@ -234,7 +257,11 @@ class KTransformersInterface(TransformersInterface):
         
     @property
     def active_cache_position(self):
-        device = self.device_map.get("blk.0.self_attn", {}).get("generate_device", "cuda:0")
+        device = normalize_torch_device(
+            self.device_map.get("blk.0.self_attn", {}).get(
+                "generate_device", self.resolved_device
+            )
+        )
         return torch.tensor([self.seq_length - 1], device=device)
     
     async def inference(self, local_messages, thread_id: str, temperature: Optional[float] = None, top_p: Optional[float] = None, max_tokens: Optional[float] = None, max_completion_tokens: Optional[float] = None):

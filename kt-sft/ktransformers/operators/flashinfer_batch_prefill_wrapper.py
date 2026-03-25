@@ -1,6 +1,9 @@
 import torch
-import flashinfer
 import gc
+try:
+	import flashinfer
+except ImportError:
+	flashinfer = None
 try:
     from flash_attn import flash_attn_with_kvcache
     print("found flash_attn")
@@ -12,17 +15,19 @@ from typing import Union, Optional
 
 def setup_seed(seed):
 	torch.manual_seed(seed)
-	torch.cuda.manual_seed_all(seed)
+	if torch.cuda.is_available():
+		torch.cuda.manual_seed_all(seed)
 
 setup_seed(998244353)
 
 torch.set_grad_enabled(False)
 torch.set_default_dtype(torch.bfloat16)
 global_dtype=torch.bfloat16
-global_device=torch.device("cuda",0)
-torch.cuda.set_device(0)
-torch.backends.cudnn.enabled =True
-torch.backends.cudnn.benchmark = True
+global_device=torch.device("cuda",0) if torch.cuda.is_available() else torch.device("cpu")
+if torch.cuda.is_available():
+	torch.cuda.set_device(0)
+	torch.backends.cudnn.enabled =True
+	torch.backends.cudnn.benchmark = True
 
 class flashInferAttn():
 	
@@ -35,6 +40,8 @@ class flashInferAttn():
 			kv_layout: str = "NHD",
 			use_cuda_graph: bool = False,
 			) -> None:
+		if flashinfer is None:
+			raise RuntimeError("flashinfer is required for CUDA balance_serve attention wrappers")
 		self.device = device
 		self.max_batch_token = max_batch_token
 		self.kv_layout = kv_layout

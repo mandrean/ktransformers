@@ -16,7 +16,6 @@ import sys, os
 import logging
 logger = logging.getLogger("dynamic_attention")
 sys.path.append(os.path.dirname(__file__) + "/../ktransformers_ext/cpu_backend")
-from ktransformers.operators.cpuinfer import CPUInfer, CPUInferKVCache
 try:
     from flash_attn import flash_attn_func, flash_attn_with_kvcache
 except:
@@ -97,6 +96,7 @@ class DynamicScaledDotProductAttention:
 
         self.topk = topk
         self.dense_layer_num = dense_layer_num
+        from ktransformers.operators.cpuinfer import CPUInfer, CPUInferKVCache
         # self.dense_layer_num = 32
         self.cache_key_states = torch.zeros(
             (self.block_num, block_size, self.kv_head_num, self.head_dim),

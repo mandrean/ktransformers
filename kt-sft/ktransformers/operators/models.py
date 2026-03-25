@@ -68,6 +68,7 @@ from ktransformers.operators.base_operator import BaseInjectedModule
 from ktransformers.util.inference_state import InferenceState
 from ktransformers.util.utils import get_compute_capability
 from ktransformers.util.custom_loader import GGUFLoader
+from ktransformers.util.embedding_runtime import embed_input_ids
 from transformers.configuration_utils import PretrainedConfig
 from ktransformers.models.modeling_llama import (
     LlamaDecoderLayer,
@@ -289,9 +290,9 @@ class KQwen2MoeModel(BaseInjectedModule):
             )
 
         if inputs_embeds is None:
-            input_ids = input_ids.to("cpu")
-            inputs_embeds = self.embed_tokens(input_ids)
-            inputs_embeds = inputs_embeds.to("cuda")
+            inputs_embeds = embed_input_ids(
+                self.embed_tokens, input_ids, output_device=input_ids.device
+            )
 
         if cache_position is None:
             past_seen_tokens = (
@@ -650,12 +651,9 @@ class KDeepseekV2Model(BaseInjectedModule):
             past_key_values_length = past_key_values.get_usable_length(seq_length)
         
         if inputs_embeds is None:
-            org_device = input_ids.device
-            # TODO move to embed_tokens's device, not hard code to cpu
-            # input_ids = input_ids.to("cpu")
-            input_ids = input_ids.to(self.embed_tokens.weight.device)
-            inputs_embeds = self.embed_tokens(input_ids).to(org_device)
-            input_ids = input_ids.to(org_device)
+            inputs_embeds = embed_input_ids(
+                self.embed_tokens, input_ids, output_device=input_ids.device
+            )
 
         if cache_position is None:
             past_seen_tokens = (
@@ -1002,9 +1000,18 @@ class KLlamaModel(BaseInjectedModule):
         transfer_map: dict = None,
         **kwargs,
     ):
+        prefill_device = kwargs.pop("prefill_device", device)
+        generate_device = kwargs.pop("generate_device", device)
 
         BaseInjectedModule.__init__(
-            self, key, gguf_loader, config, orig_module, device, **kwargs
+            self,
+            key,
+            gguf_loader,
+            config,
+            orig_module,
+            prefill_device=prefill_device,
+            generate_device=generate_device,
+            **kwargs,
         )
         self.per_layer_prefill_intput_threshold = per_layer_prefill_intput_threshold
         self.transfer_map = transfer_map
@@ -1016,12 +1023,16 @@ class KLlamaModel(BaseInjectedModule):
             config_yaml = yaml.safe_load(file.read())
             self.long_context_config = config_yaml.get("long_context")
             self.ext_config = config_yaml.get("ext")
+            attn_config = config_yaml.get("attn", {})
+        self.prefill_chunk_size = self.long_context_config.get(
+            "chunk_size", attn_config.get("chunk_size", 256)
+        )
 
         KLlamaModel.dynamic_sdpa = DynamicScaledDotProductAttention(
             max_seq_len=self.long_context_config["max_seq_len"],
             block_size=self.long_context_config["block_size"],
             config=config,
-            device=torch.device("cuda"),
+            device=torch.device(generate_device),
             local_windows_len=self.long_context_config["local_windows_len"],
             topk=self.long_context_config["second_select_num"],
             threads_num=self.ext_config["cpu_infer"],
@@ -1034,7 +1045,7 @@ class KLlamaModel(BaseInjectedModule):
             preselect_block_count=self.long_context_config["preselect_block_count"],
             layer_step=self.long_context_config["layer_step"],
             token_step=self.long_context_config["token_step"],
-            prefill_chunk_size=self.long_context_config["chunk_size"],
+            prefill_chunk_size=self.prefill_chunk_size,
             use_attn_sparsity=False,
         )
 
@@ -1095,6 +1106,11 @@ class KLlamaModel(BaseInjectedModule):
                 "Please use an appropriate `Cache` class (https://huggingface.co/docs/transformers/v4.41.3/en/internal/generation_utils#transformers.Cache)"
             )
 
+        if inputs_embeds is None:
+            inputs_embeds = embed_input_ids(
+                self.embed_tokens, input_ids, output_device=input_ids.device
+            )
+
         if cache_position is None:
             past_seen_tokens = (
                 past_key_values.get_seq_length() if past_key_values is not None else 0
@@ -1102,16 +1118,14 @@ class KLlamaModel(BaseInjectedModule):
             cache_position = torch.arange(
                 past_seen_tokens,
                 past_seen_tokens + inputs_embeds.shape[1],
-                device="cuda",
+                device=inputs_embeds.device,
             )
         if position_ids is None:
             position_ids = cache_position.unsqueeze(0)
 
         causal_mask = None
-        chunck_size = self.long_context_config["chunk_size"]
+        chunck_size = self.prefill_chunk_size
         cur_idx = 0
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids.to("cpu"))
         q_len = cache_position.size(0)
 
         # generate
@@ -1130,7 +1144,6 @@ class KLlamaModel(BaseInjectedModule):
                 return_dict,
             )
         elif q_len <= chunck_size:
-            inputs_embeds = inputs_embeds.to('cuda')
             output = self.forward_chunk(
                 inputs_embeds,
                 causal_mask,
@@ -1155,8 +1168,11 @@ class KLlamaModel(BaseInjectedModule):
         while cur_idx < q_len:
             print(f'current prefill length: {cur_idx}')
             chunk_mask = None
+            execution_device = position_ids.device
             if inputs_embeds.device.type == 'cpu':
-                tmp_inputs_embeds = inputs_embeds[:, cur_idx : min(cur_idx + chunck_size, q_len)].to("cuda")
+                tmp_inputs_embeds = inputs_embeds[
+                    :, cur_idx : min(cur_idx + chunck_size, q_len)
+                ].to(execution_device)
             else:
                 tmp_inputs_embeds = inputs_embeds[:, cur_idx : min(cur_idx + chunck_size, q_len)]
             output_with_past = self.forward_chunk(
@@ -1577,9 +1593,9 @@ class KQwen3MoeModel(BaseInjectedModule):
         #     )
 
         if inputs_embeds is None:
-            input_ids = input_ids.to("cpu")
-            inputs_embeds = self.embed_tokens(input_ids)
-            inputs_embeds = inputs_embeds.to("cuda")
+            inputs_embeds = embed_input_ids(
+                self.embed_tokens, input_ids, output_device=input_ids.device
+            )
 
         if cache_position is None:
             past_seen_tokens = (

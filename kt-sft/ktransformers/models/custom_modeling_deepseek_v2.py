@@ -12,11 +12,15 @@ from ktransformers.server.balance_serve.inference.forward_batch import ForwardBa
 from ktransformers.models.custom_cache import KDeepSeekV3Cache
 from  ktransformers.models.modeling_deepseek import DeepseekV2Model,  DeepseekV2PreTrainedModel
 from ktransformers.models.configuration_deepseek import DeepseekV2Config
+from ktransformers.util.embedding_runtime import embed_model_input_ids
 
 
 torch.set_grad_enabled(False)
 torch.set_default_dtype(torch.bfloat16)
-import flashinfer
+try:
+    import flashinfer
+except ImportError:
+    flashinfer = None
 
 class KDeepseekV2ForCausalLM(DeepseekV2PreTrainedModel):
 
@@ -35,10 +39,13 @@ class KDeepseekV2ForCausalLM(DeepseekV2PreTrainedModel):
 
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        
+
 
     def init_wrapper(self, use_cuda_graph, device, max_batch_size, max_pages):
         self.use_cuda_graph = use_cuda_graph
+        if str(device).split(":", 1)[0] != "cuda" or flashinfer is None:
+            self.wrapper = None
+            return
         self.workspace_buffer = torch.empty(128 * 1024 * 1024, dtype=torch.int8).to(0)
         self.qo_indptr_buf = torch.empty((max_batch_size+1,), dtype=torch.int32, device=device)
         self.paged_kv_indptr_buf = torch.empty((max_batch_size+1,), dtype=torch.int32, device=device)
@@ -56,12 +63,14 @@ class KDeepseekV2ForCausalLM(DeepseekV2PreTrainedModel):
 
     def batch_embeddings(self, batch: ForwardBatchInput, device="cuda:0"):
         features = []
+        target_dtype = torch.float16 if str(device).split(":", 1)[0] == "mps" else torch.bfloat16
         for i in range(batch.batch_size):
             tokens = batch.minibatch.tokens.contiguous()
-            feature = (
-                self.model.embed_tokens(tokens.to(torch.device('cpu')))
-                .to(torch.bfloat16)
-                .to(device=device)
+            feature = embed_model_input_ids(
+                self,
+                tokens,
+                output_device=device,
+                output_dtype=target_dtype,
             )
             features.append(feature)
 
@@ -77,14 +86,37 @@ class KDeepseekV2ForCausalLM(DeepseekV2PreTrainedModel):
         page_idx: torch.Tensor | None = None,
         page_offset: torch.Tensor | None = None,
     ) -> ForwardBatchOutput:
-        current_stream = torch.cuda.current_stream()
-
-        forward_batch_output = ForwardBatchOutput()
-
-        
         hidden_states = features[0]
+        if hidden_states.device.type != "cuda":
+            residual = torch.zeros_like(hidden_states)
+            for i, decode_layer in enumerate(self.model.layers):
+                hidden_states, residual = decode_layer.input_layernorm(hidden_states, num_tokens_tensors, residual)
+                hidden_states = decode_layer.self_attn(hidden_states, self.kv_cache,
+                                                       position_ids=batch.minibatch.position_ids,
+                                                       wrapper=None, bsz_tensors=num_tokens_tensors,
+                                                       cache_position=batch.minibatch.positions,
+                                                       batch_indices=batch.minibatch.batch_indices,
+                                                       kv_indices=batch.minibatch.kv_indices,
+                                                       kv_indptr=batch.minibatch.kv_indptr,
+                                                       kv_last_page_len=batch.minibatch.kv_last_page_len,
+                                                       q_indptr=batch.minibatch.q_indptr,
+                                                       page_idx=page_idx,
+                                                       page_offset=page_offset
+                                                       )
 
+                hidden_states, residual = decode_layer.post_attention_layernorm(hidden_states, num_tokens_tensors, residual)
+                if i < 3:
+                    hidden_states = decode_layer.mlp(hidden_states, num_tokens_tensors)
+                else:
+                    hidden_states = decode_layer.mlp(hidden_states.unsqueeze(0), num_tokens_tensors)
+                    hidden_states = hidden_states.squeeze(0)
+            forward_batch_output = ForwardBatchOutput()
+            local_logit = self.lm_head(self.model.norm(hidden_states[batch.minibatch.logits_start], num_tokens_tensors, residual[batch.minibatch.logits_start])[0])
+            forward_batch_output.logits.append(local_logit)
+            return forward_batch_output
 
+        current_stream = torch.cuda.current_stream()
+        forward_batch_output = ForwardBatchOutput()
         with torch.cuda.stream(current_stream):
             residual = torch.zeros_like(hidden_states)
             for i, decode_layer in enumerate(self.model.layers):
@@ -130,7 +162,6 @@ class KDeepseekV2ForCausalLM(DeepseekV2PreTrainedModel):
         with torch.cuda.stream(current_stream):
 
             local_logit = self.lm_head(self.model.norm(hidden_states[batch.minibatch.logits_start], num_tokens_tensors, residual[batch.minibatch.logits_start])[0])
-            # local_logit = local_logit[batch.minibatch.logits_start]
             forward_batch_output.logits.append(local_logit)
 
         return forward_batch_output
@@ -146,8 +177,9 @@ class KDeepseekV2ForCausalLM(DeepseekV2PreTrainedModel):
         sm_scale: float,
         q_data_type: torch.dtype,
         kv_data_type: torch.dtype,):
+        if self.wrapper is None:
+            return
         minibatch = batch.minibatch
-        
+
         self.wrapper.plan(minibatch.q_indptr, minibatch.kv_indptr, minibatch.kv_indices, 
                           minibatch.kv_len, num_heads, head_dim_ckv, head_dim_kpe, page_size, causal, sm_scale, q_data_type, kv_data_type)
-        

@@ -306,6 +306,21 @@ class KGQACache(nn.Module):
 
         self.max_cache_len = self.k_caches[0].shape[0]*self.k_caches[0].shape[1]
 
+    def update(
+        self,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        layer_idx: int,
+        page_idx: torch.Tensor,
+        page_offset: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        k_out = self.k_caches[layer_idx]
+        v_out = self.v_caches[layer_idx]
+
+        k_out[page_idx, page_offset] = key_states.reshape(-1, *key_states.shape[2:])
+        v_out[page_idx, page_offset] = value_states.reshape(-1, *value_states.shape[2:])
+        return k_out, v_out
+
 
         
     def get_page_table(self, cache_position: torch.Tensor, q_indptr: torch.Tensor, kv_indptr: torch.Tensor, kv_indices: torch.Tensor, bsz_tensors: torch.tensor):

@@ -1,0 +1,175 @@
+name: PR Balance Serve Apple
+
+on:
+  pull_request:
+    branches:
+      - main
+      - develop
+    types: [synchronize, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-balance-serve-apple-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      balance_serve: ${{ steps.filter.outputs.balance_serve }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Fail if the PR does not have the 'run-ci' label
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'run-ci')
+        run: |
+          echo "This pull request does not have the 'run-ci' label. Failing the workflow."
+          exit 1
+
+      - name: Fail if the PR is a draft
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
+        run: |
+          echo "This pull request is a draft. Failing the workflow."
+          exit 1
+
+      - name: Detect file changes
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            balance_serve:
+              - "kt-sft/sched_ext.py"
+              - "kt-sft/setup.py"
+              - "kt-sft/csrc/balance_serve/**"
+              - "kt-sft/ktransformers/server/backend/base.py"
+              - "kt-sft/ktransformers/server/backend/interfaces/balance_serve.py"
+              - "kt-sft/ktransformers/server/balance_serve/**"
+              - "kt-sft/ktransformers/operators/balance_serve_attention.py"
+              - "kt-sft/ktransformers/operators/flashinfer_batch_prefill_wrapper.py"
+              - "kt-sft/ktransformers/operators/attention.py"
+              - "kt-sft/ktransformers/models/custom_cache.py"
+              - "kt-sft/ktransformers/models/custom_modeling_deepseek_v2.py"
+              - "kt-sft/ktransformers/models/custom_modeling_deepseek_v3.py"
+              - "kt-sft/ktransformers/models/custom_modeling_qwen2_moe.py"
+              - "kt-sft/ktransformers/models/custom_modeling_qwen3_moe.py"
+              - "kt-sft/ktransformers/util/model_runtime.py"
+              - "kt-sft/ktransformers/server/config/log.py"
+              - "kt-sft/tests/test_issue2_runtime_paths.py"
+              - "kt-sft/tests/test_balance_serve_sched_ext.py"
+              - "kt-sft/ktransformers/optimize/optimize_rules/mps/*serve.yaml"
+              - ".github/workflows/balance-serve-apple.yml"
+
+  balance-serve-linux:
+    needs: [check-changes]
+    if: always() && !failure() && !cancelled() &&
+      (needs.check-changes.outputs.balance_serve == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: ${{ github.workspace }}/kt-sft
+      USE_BALANCE_SERVE: "1"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Log runner details
+        run: |
+          uname -m
+          python - <<'PY'
+          import platform
+          print(platform.platform())
+          print(platform.python_version())
+          PY
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pytest torch safetensors packaging pyyaml "transformers==4.51.3" fastapi uvicorn pyzmq sqlalchemy
+
+      - name: Verify sched_ext import
+        run: |
+          python - <<'PY'
+          import sched_ext
+          print(sched_ext.__file__)
+          PY
+
+      - name: Run balance_serve regression tests
+        run: |
+          pytest kt-sft/tests/test_issue2_runtime_paths.py kt-sft/tests/test_balance_serve_sched_ext.py -q
+
+  balance-serve-macos:
+    needs: [check-changes]
+    if: always() && !failure() && !cancelled() &&
+      (needs.check-changes.outputs.balance_serve == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: macos-15
+    env:
+      PYTHONPATH: ${{ github.workspace }}/kt-sft
+      USE_BALANCE_SERVE: "1"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Log runner details
+        run: |
+          uname -m
+          sw_vers
+          python - <<'PY'
+          import platform
+          print(platform.platform())
+          print(platform.python_version())
+          PY
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pytest torch safetensors packaging pyyaml "transformers==4.51.3" fastapi uvicorn pyzmq sqlalchemy
+
+      - name: Verify sched_ext import
+        run: |
+          python - <<'PY'
+          import sched_ext
+          import torch
+          print(sched_ext.__file__)
+          print(torch.backends.mps.is_available())
+          PY
+
+      - name: Run balance_serve regression tests
+        run: |
+          pytest kt-sft/tests/test_issue2_runtime_paths.py kt-sft/tests/test_balance_serve_sched_ext.py -q
+
+  pr-test-balance-serve-finish:
+    needs:
+      - check-changes
+      - balance-serve-linux
+      - balance-serve-macos
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check all dependent job statuses
+        run: |
+          json_needs='${{ toJson(needs) }}'
+          job_names=$(echo "$json_needs" | jq -r 'keys_unsorted[]')
+
+          for job in $job_names; do
+            result=$(echo "$json_needs" | jq -r --arg j "$job" '.[$j].result')
+            echo "$job: $result"
+            if [[ "$result" == "failure" || "$result" == "cancelled" ]]; then
+              echo "The above jobs failed."
+              exit 1
+            fi
+          done
+
+          echo "All jobs completed successfully"

@@ -17,7 +17,10 @@ import locale
 from pathlib import Path
 from logging.handlers import BaseRotatingHandler
 import time
-import colorlog
+try:
+    import colorlog
+except ImportError:
+    colorlog = None
 
 from ktransformers.server.config.config import Config
 
@@ -153,16 +156,19 @@ class Logger(object):
         color_fmt = (
             '%(log_color)s%(asctime)s %(levelname)s %(pathname)s[%(lineno)d]: %(message)s'
         )
-        color_formatter = colorlog.ColoredFormatter(
-            color_fmt,
-            log_colors={
-                'DEBUG': 'cyan',
-                'INFO': 'green',
-                'WARNING': 'yellow',
-                'ERROR': 'red',
-                'CRITICAL': 'bold_red'
-            }
-        )
+        if colorlog is not None:
+            color_formatter = colorlog.ColoredFormatter(
+                color_fmt,
+                log_colors={
+                    'DEBUG': 'cyan',
+                    'INFO': 'green',
+                    'WARNING': 'yellow',
+                    'ERROR': 'red',
+                    'CRITICAL': 'bold_red'
+                }
+            )
+        else:
+            color_formatter = logging.Formatter(fmt)
 
         sh = logging.StreamHandler()
         sh.setFormatter(color_formatter)

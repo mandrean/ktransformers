@@ -1,0 +1,27 @@
+- match:
+    name: "^lm_head$"
+    class: torch.nn.Linear
+  replace:
+    class: ktransformers.operators.linear.KTransformersLinear
+    kwargs:
+      generate_device: "mps"
+      prefill_device: "mps"
+      generate_op: "KLinearApple"
+      prefill_op: "KLinearApple"
+- match:
+    name: "^model\\.layers\\..*$"
+    class: torch.nn.Linear
+  replace:
+    class: ktransformers.operators.linear.KTransformersLinear
+    kwargs:
+      generate_device: "mps"
+      prefill_device: "mps"
+      generate_op: "KLinearApple"
+      prefill_op: "KLinearApple"
+- match:
+    name: "^model.embed_tokens$"
+  replace:
+    class: "default"
+    kwargs:
+      generate_device: "mps"
+      prefill_device: "mps"

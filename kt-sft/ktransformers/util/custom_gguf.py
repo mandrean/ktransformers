@@ -24,10 +24,21 @@ from typing import Sequence
 import os
 from enum import IntEnum
 import torch
-if not torch.xpu.is_available():
-    import KTransformersOps
 import ctypes
 import math
+from ktransformers.util.optional_extensions import (
+    get_ktransformers_ops,
+    require_ktransformers_ops,
+)
+
+KTransformersOps = get_ktransformers_ops()
+
+
+def _require_ktransformers_ops_module(feature: str):
+    global KTransformersOps
+    if KTransformersOps is None:
+        KTransformersOps = require_ktransformers_ops(feature)
+    return KTransformersOps
 
 class GGMLQuantizationType(IntEnum):
     F32     = 0
@@ -260,7 +271,7 @@ def dequantize_q2_k_gpu(data, device:str ="cuda", target_dtype = torch.get_defau
     # TODO: this and from_numpy in other functions will cause a warning saying that numpy is not writable, 
     # the best way to fix this is transfer ptr to KTransformersOps instead of Tensor.
     c_pointer = ctypes.addressof(ctypes.cast(data.ctypes.data, ctypes.POINTER(ctypes.c_int8)).contents)
-    return KTransformersOps.dequantize_q2_k(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
+    return _require_ktransformers_ops_module("GGUF GPU dequantization").dequantize_q2_k(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
 
 def dequantize_q3_k(data):
     # C implementation
@@ -312,7 +323,7 @@ def dequantize_q3_k_gpu(data, device:str ="cuda", target_dtype = torch.get_defau
     # TODO: this and from_numpy in other functions will cause a warning saying that numpy is not writable, 
     # the best way to fix this is transfer ptr to KTransformersOps instead of Tensor.
     c_pointer = ctypes.addressof(ctypes.cast(data.ctypes.data, ctypes.POINTER(ctypes.c_int8)).contents)
-    return KTransformersOps.dequantize_q3_k(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
+    return _require_ktransformers_ops_module("GGUF GPU dequantization").dequantize_q3_k(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
 
 def dequantize_q4_k(data):
     # C implementation
@@ -344,7 +355,7 @@ def dequantize_q4_k_gpu(data, device:str ="cuda", target_dtype = torch.get_defau
     # TODO: this and from_numpy in other functions will cause a warning saying that numpy is not writable, 
     # the best way to fix this is transfer ptr to KTransformersOps instead of Tensor.
     c_pointer = ctypes.addressof(ctypes.cast(data.ctypes.data, ctypes.POINTER(ctypes.c_int8)).contents)
-    return KTransformersOps.dequantize_q4_k(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
+    return _require_ktransformers_ops_module("GGUF GPU dequantization").dequantize_q4_k(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
 
 def dequantize_q5_k(data):
     # C implementation
@@ -410,7 +421,7 @@ def dequantize_q5_k_gpu(data, device:str ="cuda", target_dtype = torch.get_defau
     # TODO: this and from_numpy in other functions will cause a warning saying that numpy is not writable, 
     # the best way to fix this is transfer ptr to KTransformersOps instead of Tensor.
     c_pointer = ctypes.addressof(ctypes.cast(data.ctypes.data, ctypes.POINTER(ctypes.c_int8)).contents)
-    return KTransformersOps.dequantize_q5_k(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
+    return _require_ktransformers_ops_module("GGUF GPU dequantization").dequantize_q5_k(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
 
 def dequantize_q6_k(data):
     # C implementation
@@ -468,7 +479,7 @@ def dequantize_q6_k_gpu(data: np.ndarray, device:str = "cuda", target_dtype = to
     num_blocks = len(data) // block_size
     data = np.frombuffer(data, dtype=data.dtype)
     c_pointer = ctypes.addressof(ctypes.cast(data.ctypes.data, ctypes.POINTER(ctypes.c_int8)).contents)
-    return KTransformersOps.dequantize_q6_k(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
+    return _require_ktransformers_ops_module("GGUF GPU dequantization").dequantize_q6_k(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
 
 kvalues_iq4nl = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.int8)
 
@@ -509,7 +520,7 @@ def dequantize_iq4_xs_gpu(data: np.ndarray, device:str = "cuda", target_dtype = 
     num_blocks = len(data) // block_size
     data = np.frombuffer(data, dtype=data.dtype)
     c_pointer = ctypes.addressof(ctypes.cast(data.ctypes.data, ctypes.POINTER(ctypes.c_int8)).contents)
-    return KTransformersOps.dequantize_iq4_xs(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
+    return _require_ktransformers_ops_module("GGUF GPU dequantization").dequantize_iq4_xs(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
 
 def dequantize_q4_0(data):
     # C implementation
@@ -571,7 +582,7 @@ def dequantize_q8_0_gpu(data, device:str = "cuda", target_dtype = torch.get_defa
     device = torch.device(device)
     data = np.frombuffer(data, dtype=data.dtype)
     c_pointer = ctypes.addressof(ctypes.cast(data.ctypes.data, ctypes.POINTER(ctypes.c_int8)).contents)
-    return KTransformersOps.dequantize_q8_0(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
+    return _require_ktransformers_ops_module("GGUF GPU dequantization").dequantize_q8_0(c_pointer, data.size, block_size, ele_per_blk, device, target_dtype)
 
 
 def dequantize_f32(data):

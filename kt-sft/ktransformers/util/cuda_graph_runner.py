@@ -7,6 +7,8 @@ Copyright (c) 2024 by KVCache.AI, All Rights Reserved.
 import torch
 from typing import Dict
 
+from ktransformers.util.embedding_runtime import embed_model_input_ids
+
 class CUDAGraphRunner:
 
     def __init__(self):
@@ -30,7 +32,9 @@ class CUDAGraphRunner:
         self.graph = torch.cuda.CUDAGraph()
         #self.graph.enable_debug_mode()
         self.model = model
-        inputs_embeds = model.model.embed_tokens(cur_token.to("cpu")).to(main_device)
+        inputs_embeds = embed_model_input_ids(
+            model, cur_token, output_device=main_device
+        )
         # torch.cuda.set_device can't set "cuda", must have a index
         if main_device == "cuda":
             main_device = "cuda:0"
@@ -67,7 +71,9 @@ class CUDAGraphRunner:
         cache_position,
     ) -> torch.Tensor:
         # Copy the input tensors to the input buffers.
-        inputs_embeds = self.model.model.embed_tokens(cur_token.to("cpu"))
+        inputs_embeds = embed_model_input_ids(
+            self.model, cur_token, output_device=self.main_device
+        )
         self.input_buffers["inputs_embeds"].copy_(inputs_embeds)
         self.input_buffers["position_ids"].copy_(position_ids)
         self.input_buffers["cache_position"].copy_(cache_position)

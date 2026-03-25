@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from asyncio import Queue
 from enum import Enum
 import sys, os
@@ -6,17 +8,7 @@ from typing import AsyncIterator, Dict, List, Optional, Tuple
 import torch
 
 from ktransformers.server.config.log import logger
-from ktransformers.server.crud.assistants.assistants import AssistantDatabaseManager
-from ktransformers.server.crud.assistants.messages import MessageDatabaseManager
-from ktransformers.server.crud.assistants.runs import RunsDatabaseManager
-from ktransformers.server.crud.assistants.threads import ThreadsDatabaseManager
 from ktransformers.server.exceptions import request_error
-from ktransformers.server.schemas.assistants.assistants import AssistantObject
-from ktransformers.server.schemas.assistants.messages import MessageCreate, MessageObject, Role
-from ktransformers.server.schemas.assistants.runs import RunObject
-from ktransformers.server.schemas.assistants.threads import ThreadObject
-from ktransformers.server.schemas.endpoints.chat import RawUsage
-from ktransformers.server.schemas.base import ObjectID, Order
 from ktransformers.server.utils.multi_timer import Profiler
 
 
@@ -87,6 +79,12 @@ class ThreadContext:
     timer: Profiler = Profiler()
 
     def __init__(self, run: RunObject,interface:BackendInterfaceBase, args: ConfigArgs = default_args) -> None:
+        from ktransformers.server.crud.assistants.assistants import AssistantDatabaseManager
+        from ktransformers.server.crud.assistants.messages import MessageDatabaseManager
+        from ktransformers.server.crud.assistants.runs import RunsDatabaseManager
+        from ktransformers.server.crud.assistants.threads import ThreadsDatabaseManager
+        from ktransformers.server.schemas.base import Order
+
         self.args = args
         self.thread_manager = ThreadsDatabaseManager()
         self.message_manager = MessageDatabaseManager()
@@ -111,6 +109,8 @@ class ThreadContext:
         self.args = args
        
     def put_user_message(self, message: MessageObject):
+        from ktransformers.server.schemas.assistants.messages import MessageObject
+
         assert (
             message.role.is_user() and message.thread_id == self.thread.id and message.status == MessageObject.Status.in_progress
         )
@@ -120,6 +120,10 @@ class ThreadContext:
         self.messages = [m for m in self.messages if m.id != message_id]
 
     async def work(self)->AsyncIterator:
+        from ktransformers.server.schemas.assistants.messages import MessageCreate, MessageObject, Role
+        from ktransformers.server.schemas.assistants.runs import RunObject
+        from ktransformers.server.schemas.endpoints.chat import RawUsage
+
         logger.debug('start working')
         user_message = self.messages[-1]
         if not user_message.role.is_user():

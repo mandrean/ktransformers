@@ -31,6 +31,7 @@ from ..base import ThreadContext, BackendInterfaceBase
 from ktransformers.server.config.log import logger
 from ..args import ConfigArgs, default_args
 from ktransformers.operators.flashinfer_wrapper import flashinfer_enabled, MLAWrapperSingleton
+from ktransformers.util.embedding_runtime import embed_model_input_ids
 from ktransformers.util.grad_wrapper import maybe_no_grad
 
 # This TextStreamer is a modified version from https://github.com/huggingface/transformers/blob/main/src/transformers/generation/streamers.py
@@ -374,9 +375,9 @@ class TransformersInterface(BackendInterfaceBase):
         self.generated_ids[:, cache_position] = input_ids.to(self.args.device).to(torch.int)
 
         device = input_ids.device
-        if not (type(self) is TransformersInterface):
-            input_ids = input_ids.to("cpu")
-        inputs_embeds = self.model.model.embed_tokens(input_ids).to(device)
+        inputs_embeds = embed_model_input_ids(
+            self.model, input_ids, output_device=device
+        )
         if self.use_static_cache:
             logits = self.model(
                 inputs_embeds=inputs_embeds,

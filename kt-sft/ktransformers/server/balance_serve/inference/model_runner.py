@@ -9,6 +9,7 @@ from torch import nn
 import queue
 import signal
 import queue
+from contextlib import nullcontext
 from typing import AsyncIterable
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
@@ -31,6 +32,7 @@ from ktransformers.models.custom_modeling_qwen2_moe import KQwen2MoeForCausalLM
 from ktransformers.models.custom_modeling_qwen3_moe import KQwen3MoeForCausalLM
 from ktransformers.server.balance_serve.inference.query_manager import QueryManager
 from ktransformers.server.balance_serve.settings import sched_ext
+from ktransformers.util.runtime import device_supports_cuda_graph, synchronize_runtime_device
 
 
 
@@ -57,26 +59,34 @@ class ModelRunner:
     output: ForwardBatchOutput
     
     def __init__(self, model = None, device = None, use_cuda_graph = False, max_decode_batch_size = 1, max_chunk_size = 4096, num_mini_batches: int = 1, page_size = 256, block_num = 8):
-        
-        self.stream = torch.cuda.Stream(device=device)
         self.model = model  # Compile and move model to the specified device
         self.device = device
         self.input = None
         self.features_buf = None
         self.output = None
         self.graph_memory_pool = None
-        self.cuda_graphs = generate_cuda_graphs(Config().chunk_size)
-        self.use_cuda_graph = use_cuda_graph
+        self.cuda_backend = bool(device_supports_cuda_graph(device))
+        self.use_cuda_graph = bool(use_cuda_graph and self.cuda_backend)
+        self.stream = torch.cuda.Stream(device=device) if self.cuda_backend else None
+        self.cuda_graphs = generate_cuda_graphs(Config().chunk_size) if self.cuda_backend else [1]
         self.model_time = 0
         self.page_size = page_size
         self.block_num = block_num
-        # GPU timing for model execution
-        self.start_model_event = torch.cuda.Event(enable_timing=True)
-        self.end_model_event = torch.cuda.Event(enable_timing=True)
+        self._start_model_time = 0.0
+        self._end_model_time = 0.0
 
-        self.graphs = [torch.cuda.CUDAGraph() for _ in range(len(self.cuda_graphs))]
-        self.page_idx_buf = [torch.zeros([self.cuda_graphs[i]], dtype=torch.int32, device = self.device) for i in range(len(self.cuda_graphs))]
-        self.page_offset_buf = [torch.zeros([self.cuda_graphs[i]], dtype=torch.int32, device = self.device) for i in range(len(self.cuda_graphs))]
+        if self.cuda_backend:
+            self.start_model_event = torch.cuda.Event(enable_timing=True)
+            self.end_model_event = torch.cuda.Event(enable_timing=True)
+            self.graphs = [torch.cuda.CUDAGraph() for _ in range(len(self.cuda_graphs))]
+            self.page_idx_buf = [torch.zeros([self.cuda_graphs[i]], dtype=torch.int32, device=self.device) for i in range(len(self.cuda_graphs))]
+            self.page_offset_buf = [torch.zeros([self.cuda_graphs[i]], dtype=torch.int32, device=self.device) for i in range(len(self.cuda_graphs))]
+        else:
+            self.start_model_event = None
+            self.end_model_event = None
+            self.graphs = []
+            self.page_idx_buf = []
+            self.page_offset_buf = []
  
         self.num_mini_batches = num_mini_batches
 
@@ -84,6 +94,23 @@ class ModelRunner:
 
         self.bsz_tensor_buf = torch.empty((1, ),dtype=torch.int32, device=device)
         self.num_tokens_tensor_buf = torch.empty((1, ),dtype=torch.int32, device=device)
+
+    def _stream_context(self):
+        if self.cuda_backend:
+            return torch.cuda.stream(self.stream)
+        return nullcontext()
+
+    def _record_start(self):
+        if self.cuda_backend:
+            self.start_model_event.record(self.stream)
+        else:
+            self._start_model_time = time.perf_counter()
+
+    def _record_end(self):
+        if self.cuda_backend:
+            self.end_model_event.record(self.stream)
+        else:
+            self._end_model_time = time.perf_counter()
 
     def model_attn_plan(self, batch, cuda_graph_idx=0):
         if isinstance(self.model, KDeepseekV3ForCausalLM):
@@ -102,6 +129,8 @@ class ModelRunner:
 
 
     def warmup(self):
+        if not self.use_cuda_graph:
+            return
 
         def capture_graphs(cuda_graph_idx):
             with torch.cuda.graph(self.graphs[cuda_graph_idx], pool=self.graph_memory_pool, stream=self.stream):
@@ -157,7 +186,7 @@ class ModelRunner:
             print(f"cuda_graph: {i+1}/{len(self.cuda_graphs)}, warmup finished.")
         
     def run(self, batch: sched_ext.BatchQueryTodo = None, query_manager: QueryManager = None):
-        with torch.cuda.stream(self.stream):
+        with self._stream_context():
 
             batch_size = len(batch.prefill_mini_batches) # TODO: calc this
             num_tokens = 0
@@ -191,14 +220,14 @@ class ModelRunner:
                 self.features = self.model.batch_embeddings(self.input[cuda_graph_idx], device=self.device)
 
 
-            self.bsz_tensor_buf.copy_(batch_size)
-            self.num_tokens_tensor_buf.copy_(torch.tensor([num_tokens], dtype=torch.int32, device=self.device))
+            self.bsz_tensor_buf[0] = batch_size
+            self.num_tokens_tensor_buf[0] = num_tokens
 
             if self.use_cuda_graph:
                 self.features_buf[cuda_graph_idx][0].copy_(self.features[0], non_blocking=True)
 
             self.model_attn_plan(self.input[cuda_graph_idx], cuda_graph_idx)
-            self.start_model_event.record(self.stream)
+            self._record_start()
             page_idx, page_offset = self.model.cache.get_page_table(self.input[cuda_graph_idx].minibatch.position_ids, self.input[cuda_graph_idx].minibatch.q_indptr, self.input[cuda_graph_idx].minibatch.kv_indptr, self.input[cuda_graph_idx].minibatch.kv_indices, self.num_tokens_tensor_buf)
             if self.use_cuda_graph:
                 self.page_idx_buf[cuda_graph_idx][:num_tokens].copy_(page_idx[:num_tokens])
@@ -218,11 +247,13 @@ class ModelRunner:
                 self.output.logits[0] = self.output.logits[0][self.input[cuda_graph_idx].minibatch.logits_start]
                 self.output.top_ps.append(self.input[cuda_graph_idx].minibatch.top_ps)
                 self.output.temperatures.append(self.input[cuda_graph_idx].minibatch.temperatures)
-            self.end_model_event.record(self.stream)
+            self._record_end()
 
 
 
     def replay(self, cuda_graph_idx=-1):
+        if not self.cuda_backend:
+            return
         with torch.cuda.stream(self.stream):
             if cuda_graph_idx != -1:
                 self.graphs[cuda_graph_idx].replay()
@@ -231,6 +262,12 @@ class ModelRunner:
 
 
     def sync(self, calc_time = True):
-        self.stream.synchronize()
+        if self.cuda_backend:
+            self.stream.synchronize()
+        else:
+            synchronize_runtime_device(self.device)
         if calc_time:
-            self.model_time = self.start_model_event.elapsed_time(self.end_model_event)  # In ms
+            if self.cuda_backend:
+                self.model_time = self.start_model_event.elapsed_time(self.end_model_event)  # In ms
+            else:
+                self.model_time = max(0.0, (self._end_model_time - self._start_model_time) * 1000.0)

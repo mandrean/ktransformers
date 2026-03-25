@@ -7,15 +7,21 @@ Copyright (c) 2024 by KVCache.AI, All Rights Reserved.
 import torch
 from torch import nn
 from ktransformers.models.modeling_deepseek import DeepseekV2Attention, apply_rotary_pos_emb
-from ktransformers.models.modeling_qwen2_moe import Qwen2MoeAttention
-from ktransformers.models.modeling_qwen3_moe import Qwen3MoeAttention
-from typing import Optional, Tuple
+from ktransformers.models.modeling_qwen2_moe import Qwen2MoeAttention, repeat_kv as repeat_kv_qwen2
+from ktransformers.models.modeling_qwen3_moe import Qwen3MoeAttention, repeat_kv as repeat_kv_qwen3
+from typing import Any, Optional, Tuple
 from ktransformers.operators.base_operator import BaseInjectedModule
 from ktransformers.util.custom_loader import GGUFLoader
 import logging
 from transformers.configuration_utils import PretrainedConfig
-from flashinfer import BatchMLAPagedAttentionWrapper
-from ktransformers.operators.flashinfer_batch_prefill_wrapper import flashInferAttn
+try:
+    from flashinfer import BatchMLAPagedAttentionWrapper
+except ImportError:
+    BatchMLAPagedAttentionWrapper = Any
+try:
+    from ktransformers.operators.flashinfer_batch_prefill_wrapper import flashInferAttn
+except ImportError:
+    flashInferAttn = Any
 from ktransformers.models.custom_cache import KDeepSeekV3Cache, KGQACache
 logger = logging.getLogger("attention")
 
@@ -25,6 +31,59 @@ def rotate_half(x):
     x1 = x[..., : x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2 :]
     return torch.cat((-x2, x1), dim=-1)
+
+
+def _gather_paged_tensor(cache: torch.Tensor, page_indices: torch.Tensor, total_length: int, page_size: int) -> torch.Tensor:
+    gathered = []
+    remaining = int(total_length)
+    for page_index in page_indices.tolist():
+        if remaining <= 0:
+            break
+        take = min(page_size, remaining)
+        gathered.append(cache[page_index, :take])
+        remaining -= take
+    return torch.cat(gathered, dim=0) if gathered else cache.new_zeros((0, *cache.shape[2:]))
+
+
+def _paged_qwen_attention(
+    query_states: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    q_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    last_page_len: torch.Tensor,
+    page_size: int,
+    repeat_kv_fn,
+    num_key_value_groups: int,
+) -> torch.Tensor:
+    outputs = []
+    for batch_idx in range(q_indptr.numel() - 1):
+        q_start = int(q_indptr[batch_idx].item())
+        q_end = int(q_indptr[batch_idx + 1].item())
+        kv_start = int(kv_indptr[batch_idx].item())
+        kv_end = int(kv_indptr[batch_idx + 1].item())
+        kv_page_count = kv_end - kv_start
+        kv_total_len = kv_page_count * page_size
+        if kv_page_count > 0:
+            kv_total_len -= page_size - int(last_page_len[batch_idx].item())
+
+        page_table = kv_indices[kv_start:kv_end]
+        keys = _gather_paged_tensor(k_cache, page_table, kv_total_len, page_size)
+        values = _gather_paged_tensor(v_cache, page_table, kv_total_len, page_size)
+
+        q = query_states[q_start:q_end].transpose(0, 1).unsqueeze(0)
+        k = repeat_kv_fn(keys.transpose(0, 1).unsqueeze(0), num_key_value_groups)
+        v = repeat_kv_fn(values.transpose(0, 1).unsqueeze(0), num_key_value_groups)
+        attn_output = torch.nn.functional.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            is_causal=True,
+        )
+        outputs.append(attn_output.squeeze(0).transpose(0, 1))
+
+    return torch.cat(outputs, dim=0)
 
 class flashinfer_attn(BaseInjectedModule, DeepseekV2Attention):
     def __init__(self,
@@ -67,6 +126,11 @@ class flashinfer_attn(BaseInjectedModule, DeepseekV2Attention):
                 num_tokens_tensors: torch.Tensor,
                 page_idx: torch.Tensor,
                 page_offset: torch.Tensor,
+                q_indptr: Optional[torch.Tensor] = None,
+                kv_indices: Optional[torch.Tensor] = None,
+                kv_indptr: Optional[torch.Tensor] = None,
+                last_page_len: Optional[torch.Tensor] = None,
+                **kwargs,
                 ):
         q_len, _ = hidden_states.size()
 
@@ -166,6 +230,10 @@ class KQwen2MoeAttention(BaseInjectedModule, Qwen2MoeAttention):
                 bsz_tensors: torch.Tensor,
                 page_idx: torch.Tensor,
                 page_offset: torch.Tensor,
+                q_indptr: Optional[torch.Tensor] = None,
+                kv_indices: Optional[torch.Tensor] = None,
+                kv_indptr: Optional[torch.Tensor] = None,
+                last_page_len: Optional[torch.Tensor] = None,
                 ):
         q_len, _ = hidden_states.size()
 
@@ -192,9 +260,30 @@ class KQwen2MoeAttention(BaseInjectedModule, Qwen2MoeAttention):
         k_cache = kv_cache.get_k_cache(self.layer_idx)
         v_cache = kv_cache.get_v_cache(self.layer_idx)
 
-
-        attn_output = wrapper.forward(query_states, k_cache, v_cache, key_states, value_states)
-  
+        if wrapper is None or hidden_states.device.type != "cuda":
+            if q_indptr is None or kv_indices is None or kv_indptr is None or last_page_len is None:
+                raise RuntimeError("Qwen2 balance_serve attention requires page-table metadata on non-CUDA backends")
+            kv_cache.update(
+                key_states.unsqueeze(0),
+                value_states.unsqueeze(0),
+                self.layer_idx,
+                page_idx,
+                page_offset,
+            )
+            attn_output = _paged_qwen_attention(
+                query_states,
+                k_cache,
+                v_cache,
+                q_indptr,
+                kv_indptr,
+                kv_indices,
+                last_page_len,
+                kv_cache.page_size,
+                repeat_kv_qwen2,
+                self.num_key_value_groups,
+            )
+        else:
+            attn_output = wrapper.forward(query_states, k_cache, v_cache, key_states, value_states)
 
         attn_output = self.o_proj(attn_output.view(q_len, self.num_heads * self.head_dim), bsz_tensors)
 
@@ -252,6 +341,10 @@ class KQwen3MoeAttention(BaseInjectedModule, Qwen3MoeAttention):
                 bsz_tensors: torch.Tensor,
                 page_idx: torch.Tensor,
                 page_offset: torch.Tensor,
+                q_indptr: Optional[torch.Tensor] = None,
+                kv_indices: Optional[torch.Tensor] = None,
+                kv_indptr: Optional[torch.Tensor] = None,
+                last_page_len: Optional[torch.Tensor] = None,
                 ):
         q_len, _ = hidden_states.size()
 
@@ -281,9 +374,30 @@ class KQwen3MoeAttention(BaseInjectedModule, Qwen3MoeAttention):
         k_cache = kv_cache.get_k_cache(self.layer_idx)
         v_cache = kv_cache.get_v_cache(self.layer_idx)
 
-
-        attn_output = wrapper.forward(query_states, k_cache, v_cache, key_states, value_states)
-  
+        if wrapper is None or hidden_states.device.type != "cuda":
+            if q_indptr is None or kv_indices is None or kv_indptr is None or last_page_len is None:
+                raise RuntimeError("Qwen3 balance_serve attention requires page-table metadata on non-CUDA backends")
+            kv_cache.update(
+                key_states.unsqueeze(0),
+                value_states.unsqueeze(0),
+                self.layer_idx,
+                page_idx,
+                page_offset,
+            )
+            attn_output = _paged_qwen_attention(
+                query_states,
+                k_cache,
+                v_cache,
+                q_indptr,
+                kv_indptr,
+                kv_indices,
+                last_page_len,
+                kv_cache.page_size,
+                repeat_kv_qwen3,
+                self.num_key_value_groups,
+            )
+        else:
+            attn_output = wrapper.forward(query_states, k_cache, v_cache, key_states, value_states)
 
         attn_output = self.o_proj(attn_output.view(q_len, self.num_heads * self.head_dim), bsz_tensors)
 
@@ -338,10 +452,17 @@ class deepseek_torch_attn(BaseInjectedModule, DeepseekV2Attention):
                 kv_indptr: Optional[torch.Tensor] = None,
                 bsz_tensors: Optional[torch.Tensor] = None,
                 last_page_len: Optional[torch.Tensor] = None,
+                kv_last_page_len: Optional[torch.Tensor] = None,
+                cache_position: Optional[torch.Tensor] = None,
+                batch_indices: Optional[torch.Tensor] = None,
+                **kwargs,
                 ):
+        if last_page_len is None:
+            last_page_len = kv_last_page_len
+        batch_count = int(bsz_tensors[0].item()) if bsz_tensors is not None else (q_indptr.numel() - 1 if q_indptr is not None else 1)
         # range bsz_tensors
         final_attention_output = torch.tensor([], device=hidden_states.device)
-        for i in range(bsz_tensors[0]):
+        for i in range(batch_count):
             batch_num_tokens_tensors = q_indptr[i+1] - q_indptr[i]
             batch_last_page_len = last_page_len[i]
             # kv_total_len is kv_len, batch_compressed_kv is compressed_kv, batch_k_pe is k_pe
@@ -442,7 +563,20 @@ class deepseek_torch_attn(BaseInjectedModule, DeepseekV2Attention):
             
             # attention_masks[i] is [q_len, k_len]
             
-            attention_weights = (attention_weights + attention_masks[i])
+            if attention_masks is not None:
+                attention_weights = attention_weights + attention_masks[i]
+            else:
+                query_positions = torch.arange(
+                    kv_total_len - q_len,
+                    kv_total_len,
+                    device=hidden_states.device,
+                )
+                key_positions = torch.arange(kv_total_len, device=hidden_states.device)
+                causal_mask = key_positions.unsqueeze(0) > query_positions.unsqueeze(1)
+                attention_weights = attention_weights.masked_fill(
+                    causal_mask.unsqueeze(0),
+                    torch.finfo(attention_weights.dtype).min,
+                )
             # attention_weights shape is [num_heads(128), q_len, k_len]
             attention_weights = nn.functional.softmax(attention_weights,dim=-1,dtype=torch.float32).to(q_pe.dtype)
             attn_output = torch.matmul(attention_weights, batch_compressed_kv) # [num_heads(128),q_len, lora_rank(512)]

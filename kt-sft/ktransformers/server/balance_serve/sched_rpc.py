@@ -62,7 +62,7 @@ class SchedulerServer:
 
                 elif method == 'cancel_query':
                     query_id = params.get('query_id')
-                    self.sched.cancel(query_id)
+                    self.sched.cancel_query(query_id)
                     response = {'status': 'ok'}
                     worker.send(pickle.dumps(response))
 

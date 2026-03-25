@@ -5,6 +5,8 @@ import numpy as np
 from safetensors import safe_open
 from typing import Dict, Any, Optional, Union
 
+from ktransformers.util.fp8 import dequantize_fp8_weight
+
 class ModelLoader(ABC):
     """
     Abstract base class for model loaders.
@@ -110,14 +112,16 @@ class SafeTensorLoader(ModelLoader):
         Returns:
             The loaded tensor
         """
+        return self._get_tensor(name).to(device)
+
+    def _get_tensor(self, name: str) -> torch.Tensor:
         if name not in self.tensor_file_map:
             raise KeyError(f"Key {name} not found in Safetensor files")
         file = self.tensor_file_map[name]
         f = self.file_handle_map.get(file)
         if f is None:
             raise FileNotFoundError(f"File {file} not found in Safetensor files")
-        tensor = f.get_tensor(name)
-        return tensor.to(device)
+        return f.get_tensor(name)
     
     def load_dequantized_tensor(self, name: str, device: str = "cpu") -> torch.Tensor:
         """
@@ -130,19 +134,12 @@ class SafeTensorLoader(ModelLoader):
         Returns:
             The dequantized tensor
         """
-        if name not in self.tensor_file_map:
-            raise KeyError(f"Key {name} not found in Safetensor files")
-        file = self.tensor_file_map[name]
-        f = self.file_handle_map.get(file)
-        if f is None:
-            raise FileNotFoundError(f"File {file} not found in Safetensor files")
-        tensor = f.get_tensor(name).to(device)
+        tensor = self._get_tensor(name)
         if name.endswith(".weight"):
-            if name[:-7] + ".weight_scale_inv" in self.tensor_file_map:
-                weight_scale_inv = f.get_tensor(name[:-7] + ".weight_scale_inv").to(device)
-                # Assuming weight_dequant function is imported
-                from ktransformers.ktransformers_ext.triton.fp8gemm import weight_dequant
-                tensor = weight_dequant(tensor, weight_scale_inv)
+            scale_name = name[:-7] + ".weight_scale_inv"
+            if scale_name in self.tensor_file_map:
+                weight_scale_inv = self._get_tensor(scale_name)
+                return dequantize_fp8_weight(tensor, weight_scale_inv, device=device)
         return tensor.to(device)
     
     def close_all_handles(self) -> None:
@@ -150,7 +147,9 @@ class SafeTensorLoader(ModelLoader):
         Close all file handles.
         """
         for handle in self.file_handle_map.values():
-            handle.close()
+            close = getattr(handle, "close", None)
+            if callable(close):
+                close()
         self.file_handle_map.clear()
 
     @classmethod
