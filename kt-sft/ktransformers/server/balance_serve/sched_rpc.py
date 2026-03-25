@@ -157,10 +157,17 @@ class SchedulerClient:
         self.socket = self.context.socket(zmq.REQ)
         self.socket.connect(self.address)
         print(f"Connected to server at {self.address}")
+
+    def close(self):
+        if getattr(self, "socket", None) is not None:
+            self.socket.close()
+            self.socket = None
+        if getattr(self, "context", None) is not None:
+            self.context.term()
+            self.context = None
     
     def __del__(self):
-        self.socket.close()
-        self.context.term()
+        self.close()
     
     def send_request(self, method, params=None):
         if params is None:

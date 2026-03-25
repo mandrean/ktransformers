@@ -44,10 +44,10 @@ import tempfile
 import asyncio
 import threading
 from contextlib import asynccontextmanager
+from contextlib import suppress
 from fastapi import FastAPI, Request
 import os
 import pickle
-import subprocess
 import tempfile
 import atexit
 import signal
@@ -294,6 +294,10 @@ class BalanceServeInterface(BackendInterfaceBase):
     # thread_related
     last_request_id: Optional[str] = None
     ever_generated_ids: Set[int] = set()
+    _engine_processes: list[Any]
+    _sched_process_handle: Any | None
+    _queue_proxy_task: asyncio.Task | None
+    _closed: bool
 
     def __init__(self, args: ConfigArgs = default_args):
         self.args = args
@@ -303,6 +307,10 @@ class BalanceServeInterface(BackendInterfaceBase):
         self.args.use_cuda_graph = self.use_cuda_graph
         self.queue_map:dict[int,asyncio.Queue] = {}
         self.thread_map: dict[int, int] = {}
+        self._engine_processes = []
+        self._sched_process_handle = None
+        self._queue_proxy_task = None
+        self._closed = False
         processes = []
         self.broadcast_endpoint = tempfile.NamedTemporaryFile(delete=False).name # @TODO add to config
         ctx = mp.get_context("spawn")
@@ -317,6 +325,7 @@ class BalanceServeInterface(BackendInterfaceBase):
         p = ctx.Process(target=run_engine, args=(self.args, self.token_queue, self.broadcast_endpoint, start_event, kvcache_event))
         p.start()
         processes.append(p)
+        self._engine_processes = processes
         kvcache_event.wait()
         log_path = os.path.join(args.log_dir, "rpc.log")
         require_native_sched_ext = (
@@ -328,30 +337,74 @@ class BalanceServeInterface(BackendInterfaceBase):
             log_path=log_path,
             require_native_extension=require_native_sched_ext,
         )
+        self._sched_process_handle = sched_process_handle
         sched_process = sched_process_handle.process
         print("sched_rpc started with PID:", sched_process.pid)
-
-        def signal_handler(signum, frame):
-            print(f"Received signal {signum}, shutting down...")
-            cleanup()
-            os._exit(0) 
-
-        def cleanup():
-            print("Cleaning up...")
-
-            for p in processes:
-                if p.is_alive():
-                    print(f"Terminating subprocess {p.pid}")
-                    p.terminate()
-                    p.join()
-
-            if sched_process_handle:
-                print(f"Terminating sched_process {sched_process.pid}")
-                sched_process_handle.terminate()
-        signal.signal(signal.SIGINT, signal_handler)   
-        signal.signal(signal.SIGTERM, signal_handler)
+        self._install_signal_handlers()
+        atexit.register(self.close)
 
         start_event.wait()
+
+    def _install_signal_handlers(self):
+        def signal_handler(signum, frame):
+            print(f"Received signal {signum}, shutting down...")
+            self.close()
+            os._exit(0)
+
+        self._signal_handler = signal_handler
+        try:
+            signal.signal(signal.SIGINT, signal_handler)
+            signal.signal(signal.SIGTERM, signal_handler)
+        except ValueError:
+            # Signal registration is only allowed in the main thread.
+            pass
+
+    @staticmethod
+    def _terminate_process(process, timeout: float = 5.0):
+        if process is None:
+            return
+        is_alive = getattr(process, "is_alive", None)
+        if callable(is_alive) and is_alive():
+            process.terminate()
+            process.join(timeout=timeout)
+            if process.is_alive():
+                kill = getattr(process, "kill", None)
+                if callable(kill):
+                    kill()
+                    process.join(timeout=timeout)
+            return
+        join = getattr(process, "join", None)
+        if callable(join):
+            join(timeout=0)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+
+        if self._queue_proxy_task is not None:
+            self._queue_proxy_task.cancel()
+            self._queue_proxy_task = None
+
+        if getattr(self, "sched_client", None) is not None:
+            self.sched_client.close()
+
+        for process in self._engine_processes:
+            self._terminate_process(process)
+        self._engine_processes = []
+
+        if self._sched_process_handle is not None:
+            self._sched_process_handle.terminate()
+            self._sched_process_handle = None
+
+        if getattr(self, "token_queue", None) is not None:
+            close = getattr(self.token_queue, "close", None)
+            if callable(close):
+                close()
+
+        if getattr(self, "broadcast_endpoint", None):
+            with suppress(FileNotFoundError):
+                os.unlink(self.broadcast_endpoint)
     
     def get_params(self, temperature: Optional[float] = None, top_p: Optional[float] = None, 
                    max_tokens: Optional[float] = None, max_completion_tokens: Optional[float] = None) -> tuple[float, float]:
@@ -381,8 +434,16 @@ class BalanceServeInterface(BackendInterfaceBase):
 
     @asynccontextmanager
     async def lifespan(self, app: FastAPI):
-        asyncio.create_task(self.queue_proxy())
-        yield
+        self._queue_proxy_task = asyncio.create_task(self.queue_proxy())
+        try:
+            yield
+        finally:
+            if self._queue_proxy_task is not None:
+                self._queue_proxy_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self._queue_proxy_task
+                self._queue_proxy_task = None
+            self.close()
 
     async def queue_proxy(self):
         print("Queue Proxy Started")
