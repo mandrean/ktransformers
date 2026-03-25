@@ -33,7 +33,7 @@ import torch
 import torch.version
 from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
 from setuptools import setup, Extension
-from torch.utils.cpp_extension import BuildExtension, CUDAExtension, CUDA_HOME, ROCM_HOME
+from torch.utils.cpp_extension import BuildExtension, CppExtension, CUDAExtension, CUDA_HOME, ROCM_HOME
 from packaging.requirements import Requirement
 try:
     from torch_musa.utils.simple_porting import SimplePorting
@@ -110,6 +110,22 @@ def balance_serve_native_deps_available() -> bool:
     if missing:
         print(
             "balance_serve native build dependencies missing, using python sched_ext fallback:",
+            ", ".join(missing),
+        )
+        return False
+    return True
+
+
+def cpuinfer_native_deps_available() -> bool:
+    required_paths = [
+        SETUP_DIR / "csrc" / "ktransformers_ext",
+        REPO_ROOT / "third_party" / "pybind11" / "CMakeLists.txt",
+        REPO_ROOT / "third_party" / "llama.cpp" / "CMakeLists.txt",
+    ]
+    missing = [str(path) for path in required_paths if not path.exists()]
+    if missing:
+        print(
+            "cpuinfer_ext build dependencies missing, skipping optional cpuinfer_ext build:",
             ", ".join(missing),
         )
         return False
@@ -291,6 +307,13 @@ class VersionInfo:
         with open(version_file, "r", encoding="utf-8") as f:
             version_match = re.search(
                 r"^__version__\s*=\s*(.*)$", f.read(), re.MULTILINE)
+        if version_match is None:
+            root_version_file = Path(VersionInfo.THIS_DIR).parent / "version.py"
+            with open(root_version_file, "r", encoding="utf-8") as f:
+                version_match = re.search(
+                    r"^__version__\s*=\s*(.*)$", f.read(), re.MULTILINE)
+        if version_match is None:
+            raise RuntimeError("Unable to determine ktransformers version from __init__.py or version.py")
         flash_version = ast.literal_eval(version_match.group(1))
         return flash_version
 
@@ -720,9 +743,11 @@ elif KTRANSFORMERS_BUILD_XPU or KTRANSFORMERS_BUILD_MPS: # XPUExtension is not a
 else:
     raise ValueError("Unsupported backend: CUDA_HOME ROCM_HOME MUSA_HOME are not set and neither XPU nor MPS is available.")
 
-ext_modules = [
-    CMakeExtension("cpuinfer_ext", os.fspath(Path("").resolve() / "csrc" / "ktransformers_ext")),
-]
+ext_modules = []
+if not KTRANSFORMERS_BUILD_MPS or cpuinfer_native_deps_available():
+    ext_modules.append(
+        CMakeExtension("cpuinfer_ext", os.fspath(Path("").resolve() / "csrc" / "ktransformers_ext"))
+    )
 py_modules = ["sched_ext"] if (with_balance and (SETUP_DIR / "sched_ext.py").exists()) else []
 
 if not (KTRANSFORMERS_BUILD_XPU or KTRANSFORMERS_BUILD_MPS):
@@ -742,11 +767,24 @@ if not (KTRANSFORMERS_BUILD_XPU or KTRANSFORMERS_BUILD_MPS):
     )
 if with_balance:
     if KTRANSFORMERS_BUILD_MPS:
-        if force_balance_native:
-            raise RuntimeError(
-                "KTRANSFORMERS_FORCE_BALANCE_NATIVE=1 was set, but native balance_serve is not supported on Apple MPS; use the python sched_ext fallback instead."
+        print("using native Apple sched_ext for balance_serve")
+        torch_lib_dir = Path(torch.__path__[0]) / "lib"
+        ext_modules.append(
+            CppExtension(
+                "sched_ext",
+                [os.fspath(SETUP_DIR / "csrc" / "balance_serve_mps" / "sched_ext.cpp")],
+                extra_compile_args={
+                    "cxx": [
+                        "-O3",
+                        "-std=c++20",
+                    ]
+                },
+                extra_link_args=[
+                    f"-Wl,-rpath,{torch_lib_dir}",
+                ],
             )
-        print("using python sched_ext fallback for balance_serve on Apple; native MPS backend is not supported")
+        )
+        py_modules = []
     else:
         native_balance_ready = balance_serve_native_deps_available()
         if native_balance_ready:

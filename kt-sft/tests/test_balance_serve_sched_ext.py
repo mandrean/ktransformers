@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import importlib
+import os
+from pathlib import Path
+import subprocess
+import sys
 
+import pytest
 import torch
 
 import sched_ext
@@ -12,6 +17,10 @@ def _test_backend() -> str:
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return "mps"
     return "cpu"
+
+
+def _kt_sft_root() -> Path:
+    return Path(__file__).resolve().parents[1]
 
 
 def _make_settings(tmp_path, backend: str | None = None, *, load_from_disk: bool = False, save_to_disk: bool = False):
@@ -120,3 +129,34 @@ def test_balance_serve_scheduler_rpc_module_imports_without_native_sched_ext():
     module = importlib.import_module("ktransformers.server.balance_serve.sched_rpc")
 
     assert hasattr(module, "SchedulerClient")
+
+
+def test_sched_ext_native_import_survives_cold_process_when_built():
+    module_path = Path(sched_ext.__file__)
+    if module_path.suffix not in {".so", ".pyd"}:
+        pytest.skip("sched_ext python fallback is active in this environment")
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(_kt_sft_root())] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sched_ext; print(sched_ext.__file__)",
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.stdout.strip().endswith((".so", ".pyd"))
+
+
+def test_sched_ext_native_extension_when_expected():
+    if os.environ.get("KTRANSFORMERS_EXPECT_NATIVE_SCHED_EXT") != "1":
+        pytest.skip("native sched_ext import is not required for this test run")
+
+    assert Path(sched_ext.__file__).suffix in {".so", ".pyd"}

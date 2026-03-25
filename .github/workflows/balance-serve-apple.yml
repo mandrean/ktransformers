@@ -1,4 +1,4 @@
-name: PR Balance Serve Python Fallback
+name: PR Balance Serve Apple
 
 on:
   pull_request:
@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-balance-serve-fallback-${{ github.ref }}
+  group: pr-balance-serve-apple-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -45,6 +45,7 @@ jobs:
               - "kt-sft/sched_ext.py"
               - "kt-sft/setup.py"
               - "kt-sft/csrc/balance_serve/**"
+              - "kt-sft/csrc/balance_serve_mps/**"
               - "kt-sft/ktransformers/server/backend/base.py"
               - "kt-sft/ktransformers/server/backend/interfaces/balance_serve.py"
               - "kt-sft/ktransformers/server/balance_serve/**"
@@ -108,7 +109,7 @@ jobs:
         run: |
           pytest kt-sft/tests/test_issue2_runtime_paths.py kt-sft/tests/test_balance_serve_sched_ext.py -q
 
-  balance-serve-fallback-macos:
+  balance-serve-native-macos:
     needs: [check-changes]
     if: always() && !failure() && !cancelled() &&
       (needs.check-changes.outputs.balance_serve == 'true' || github.event_name == 'workflow_dispatch')
@@ -116,6 +117,7 @@ jobs:
     env:
       PYTHONPATH: ${{ github.workspace }}/kt-sft
       USE_BALANCE_SERVE: "1"
+      KTRANSFORMERS_EXPECT_NATIVE_SCHED_EXT: "1"
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -140,7 +142,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install numpy pytest torch safetensors packaging pyyaml "transformers==4.51.3" fastapi uvicorn pyzmq sqlalchemy
 
-      - name: Verify Python sched_ext fallback import
+      - name: Build native Apple sched_ext
+        run: |
+          cd kt-sft
+          python setup.py build_ext --inplace
+
+      - name: Verify native Apple sched_ext import
         run: |
           python - <<'PY'
           from pathlib import Path
@@ -149,10 +156,10 @@ jobs:
           path = Path(sched_ext.__file__).resolve()
           print(path)
           print(torch.backends.mps.is_available())
-          assert path.name == "sched_ext.py", path
+          assert path.suffix in {".so", ".pyd"}, path
           PY
 
-      - name: Run balance_serve fallback regression tests
+      - name: Run balance_serve Apple regression tests
         run: |
           pytest kt-sft/tests/test_issue2_runtime_paths.py kt-sft/tests/test_balance_serve_sched_ext.py -q
 
@@ -160,7 +167,7 @@ jobs:
     needs:
       - check-changes
       - balance-serve-fallback-linux
-      - balance-serve-fallback-macos
+      - balance-serve-native-macos
     if: always()
     runs-on: ubuntu-latest
     steps:

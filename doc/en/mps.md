@@ -27,13 +27,14 @@ This support is still **Experimental**. It is intended to make Apple-native loca
 - Apple-native embedding lookup on MPS
 - Apple-safe FP8 safetensor fallback paths
 - correct rotary runtime-buffer materialization after GGUF/meta injection, so the Apple GGUF path no longer leaves RoPE state on `meta`
+- an experimental native Apple `sched_ext` module for `balance_serve` when built with `USE_BALANCE_SERVE=1`
 - optional `apple-mlx` extra for Apple-specific acceleration work
 
 ## Known Limitations
 
 - Apple support is **Experimental**
 - CUDA-only features such as CUDA graphs, Marlin, and FlashInfer are not available on MPS
-- `balance_serve` on Apple currently uses the Python `sched_ext` fallback; the restored native `csrc/balance_serve` backend is not yet a validated MPS-native path
+- Apple `balance_serve` now has an experimental native `sched_ext` path, but the restored archived `csrc/balance_serve` backend is still not a validated full-featured MPS-native implementation
 - for **fine-tuning on a Mac**, the practical path today is still plain **LLaMA-Factory on MPS** rather than `USE_KT=1`
 - TinyLlama is the recommended first validation target; larger models still depend heavily on unified memory size, GGUF choice, and overall quantization footprint
 
@@ -99,6 +100,12 @@ If you do not want the optional MLX extra:
 
 ```bash
 KTRANSFORMERS_FORCE_BUILD=TRUE pip install -e . --no-build-isolation
+```
+
+If you also want the experimental native Apple `sched_ext` for `balance_serve`, add `USE_BALANCE_SERVE=1` during install:
+
+```bash
+USE_BALANCE_SERVE=1 KTRANSFORMERS_FORCE_BUILD=TRUE pip install -e ".[apple-mlx]" --no-build-isolation
 ```
 
 ### 6. Verify the Install
