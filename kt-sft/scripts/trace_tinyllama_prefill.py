@@ -13,6 +13,7 @@ import torch
 from transformers import AutoConfig
 
 from ktransformers.util.prefill_debug import (
+    DEFAULT_TINYLLAMA_ATTENTION_MODULES,
     DEFAULT_TINYLLAMA_LOADER_KEYS,
     DEFAULT_TINYLLAMA_TRACE_MODULES,
     build_binary_layer_probe_names,
@@ -21,8 +22,10 @@ from ktransformers.util.prefill_debug import (
     cleanup_model,
     first_nonfinite_module,
     inspect_backend_weight,
+    inspect_linear_runtime,
     inspect_llama_qk_remap,
     inspect_loader_tensor,
+    replay_linear_with_captured_input,
     trace_ktransformers_prefill,
     trace_transformers_prefill,
 )
@@ -43,6 +46,24 @@ def _print_trace_summary(label: str, trace_result: dict):
             f"[{label}] first non-finite module: {first['module']} "
             f"(call={first['call_index']}, dtype={first['dtype']}, device={first['device']})"
         )
+    first_input = trace_result.get("first_nonfinite_input")
+    if first_input is None:
+        print(f"[{label}] first non-finite module input: none")
+    else:
+        input_stats = first_input["input_stats"]
+        print(
+            f"[{label}] first non-finite module input: {first_input['module']} "
+            f"(call={first_input['call_index']}, dtype={input_stats['dtype']}, device={input_stats['device']})"
+        )
+
+    first_attention = trace_result.get("first_nonfinite_attention_stage")
+    if first_attention is None:
+        print(f"[{label}] first non-finite attention stage: none")
+    else:
+        print(
+            f"[{label}] first non-finite attention stage: {first_attention['module']}::{first_attention['stage']} "
+            f"(call={first_attention['call_index']}, dtype={first_attention['dtype']}, device={first_attention['device']})"
+        )
 
     seen = set()
     for entry in trace_result["ordered_traces"]:
@@ -54,6 +75,32 @@ def _print_trace_summary(label: str, trace_result: dict):
             f"finite={entry['isfinite']} shape={entry['shape']} "
             f"min={entry['min']} max={entry['max']} mean={entry['mean']}"
         )
+        if "input_stats" in entry:
+            input_stats = entry["input_stats"]
+            print(
+                f"[{label}] {entry['module']} input: "
+                f"finite={input_stats['isfinite']} shape={input_stats['shape']} "
+                f"min={input_stats['min']} max={input_stats['max']} mean={input_stats['mean']}"
+            )
+        if "linear_state" in entry:
+            print(f"[{label}] {entry['module']} runtime: {entry['linear_state']}")
+
+    for entry in trace_result.get("ordered_attention_stage_traces", []):
+        print(
+            f"[{label}] attention {entry['module']}::{entry['stage']}: "
+            f"finite={entry['isfinite']} shape={entry['shape']} "
+            f"min={entry['min']} max={entry['max']} mean={entry['mean']}"
+        )
+
+
+def _print_replay_result(label: str, replay_result: dict):
+    print(f"[{label}] replay input stats: {replay_result['input_stats']}")
+    print(f"[{label}] active output: {replay_result['active_output']}")
+    print(f"[{label}] torch output: {replay_result['torch_output']}")
+    print(f"[{label}] f.linear output: {replay_result['f_linear_output']}")
+    print(f"[{label}] active vs torch: {replay_result['active_vs_torch']}")
+    print(f"[{label}] active vs f.linear: {replay_result['active_vs_f_linear']}")
+    print(f"[{label}] torch vs f.linear: {replay_result['torch_vs_f_linear']}")
 
 
 def _print_loader_inspection(loader, model, module_names, first_nonfinite):
@@ -134,6 +181,8 @@ def main():
     parser.add_argument("--inspect-loader", action="store_true")
     parser.add_argument("--inspect-remap", action="store_true")
     parser.add_argument("--disable-llama-qk-remap", action="store_true")
+    parser.add_argument("--compare-cache-off", action="store_true")
+    parser.add_argument("--compare-qk-remap-off", action="store_true")
     parser.add_argument("--binary-layer-sweep", action="store_true")
     parser.add_argument("--trace-modules", nargs="*")
     args = parser.parse_args()
@@ -161,8 +210,24 @@ def main():
         add_generation_prompt=True,
         return_tensors="pt",
     )
-    primary_trace = trace_ktransformers_prefill(primary_model, inputs, module_names=module_names)
+    primary_trace = trace_ktransformers_prefill(
+        primary_model,
+        inputs,
+        module_names=module_names,
+        attention_module_names=DEFAULT_TINYLLAMA_ATTENTION_MODULES,
+        capture_tensors_for_modules=["model.layers.0.self_attn.o_proj"],
+    )
     _print_trace_summary("ktransformers-primary", primary_trace)
+    if "model.layers.0.self_attn.o_proj" in primary_trace["captured_tensors"]:
+        runtime = inspect_linear_runtime(primary_model, "model.layers.0.self_attn.o_proj")
+        print(f"[ktransformers-primary] o_proj runtime inspection: {runtime}")
+        replay = replay_linear_with_captured_input(
+            primary_model,
+            "model.layers.0.self_attn.o_proj",
+            primary_trace["captured_tensors"]["model.layers.0.self_attn.o_proj"]["input"],
+            input_device=primary_trace["captured_tensors"]["model.layers.0.self_attn.o_proj"]["input_device"],
+        )
+        _print_replay_result("ktransformers-primary", replay)
 
     if args.inspect_loader:
         _print_loader_inspection(loader, primary_model, module_names, first_nonfinite_module(primary_trace))
@@ -180,7 +245,13 @@ def main():
             seed=args.seed,
             apply_llama_qk_remap=not args.disable_llama_qk_remap,
         )
-        compare_trace = trace_ktransformers_prefill(compare_model, inputs, module_names=module_names)
+        compare_trace = trace_ktransformers_prefill(
+            compare_model,
+            inputs,
+            module_names=module_names,
+            attention_module_names=DEFAULT_TINYLLAMA_ATTENTION_MODULES,
+            capture_tensors_for_modules=["model.layers.0.self_attn.o_proj"],
+        )
         _print_trace_summary("ktransformers-compare", compare_trace)
         primary_first = first_nonfinite_module(primary_trace)
         compare_first = first_nonfinite_module(compare_trace)
@@ -195,6 +266,37 @@ def main():
             print("[diagnosis] Divergent first failure points suggest a backend-specific execution issue.")
         cleanup_model(compare_model, args.device)
 
+    if args.compare_cache_off:
+        cache_off_trace = trace_ktransformers_prefill(
+            primary_model,
+            inputs,
+            module_names=module_names,
+            attention_module_names=DEFAULT_TINYLLAMA_ATTENTION_MODULES,
+            capture_tensors_for_modules=["model.layers.0.self_attn.o_proj"],
+            use_cache=False,
+        )
+        _print_trace_summary("ktransformers-cache-off", cache_off_trace)
+
+    if args.compare_qk_remap_off and not args.disable_llama_qk_remap:
+        remap_off_model, _, _ = build_ktransformers_debug_model(
+            model_path=args.model_path,
+            model_config_path=model_config_path,
+            gguf_path=args.gguf_path,
+            optimize_config_path=args.optimize_config_path,
+            device=args.device,
+            seed=args.seed,
+            apply_llama_qk_remap=False,
+        )
+        remap_off_trace = trace_ktransformers_prefill(
+            remap_off_model,
+            inputs,
+            module_names=module_names,
+            attention_module_names=DEFAULT_TINYLLAMA_ATTENTION_MODULES,
+            capture_tensors_for_modules=["model.layers.0.self_attn.o_proj"],
+        )
+        _print_trace_summary("ktransformers-qk-remap-off", remap_off_trace)
+        cleanup_model(remap_off_model, args.device)
+
     if args.compare_transformers:
         ref_model, ref_tokenizer = build_transformers_reference_model(args.model_path, device=args.device)
         ref_inputs = ref_tokenizer.apply_chat_template(
@@ -202,7 +304,13 @@ def main():
             add_generation_prompt=True,
             return_tensors="pt",
         )
-        ref_trace = trace_transformers_prefill(ref_model, ref_inputs, device=args.device, module_names=module_names)
+        ref_trace = trace_transformers_prefill(
+            ref_model,
+            ref_inputs,
+            device=args.device,
+            module_names=module_names,
+            capture_tensors_for_modules=["model.layers.0.self_attn.o_proj"],
+        )
         _print_trace_summary("transformers-reference", ref_trace)
         cleanup_model(ref_model, args.device)
 

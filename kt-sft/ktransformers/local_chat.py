@@ -78,6 +78,102 @@ def write_to_file(content, file_path: str = 'ktransformers/mark_content.txt', mo
     with open(file_path, mode, encoding=encoding) as f:
         f.write(content) 
 
+
+def run_local_chat_prompt(
+    model,
+    tokenizer,
+    config,
+    content: str,
+    runtime_device: str,
+    max_new_tokens: int = 1000,
+    use_cuda_graph: bool = True,
+    mode: str = "normal",
+    force_think: bool = False,
+    chunk_size: int = 8192,
+    capture_text: bool = False,
+):
+    messages = [{"role": "user", "content": content}]
+    input_tensor = tokenizer.apply_chat_template(
+        messages, add_generation_prompt=True, return_tensors="pt"
+    )
+    if force_think:
+        token_thinks = torch.tensor(
+            [tokenizer.encode("<think>\\n", add_special_tokens=False)],
+            device=input_tensor.device,
+        )
+        input_tensor = torch.cat([input_tensor, token_thinks], dim=1)
+
+    if mode == "long_context":
+        assert (
+            Config().long_context_config["max_seq_len"] > input_tensor.shape[1] + max_new_tokens
+        ), "please change max_seq_len in  ~/.ktransformers/config.yaml"
+
+    use_flashinfer = (
+        platform.system() != "Windows"
+        and config.architectures[0] in ("DeepseekV2ForCausalLM", "DeepseekV3ForCausalLM")
+        and flashinfer_enabled
+        and get_compute_capability() >= 8
+        and device_manager.gpu_vendor == GPUVendor.NVIDIA
+    )
+
+    generation_kwargs = dict(
+        model=model,
+        tokenizer=tokenizer,
+        inputs=input_tensor.to(runtime_device),
+        max_new_tokens=max_new_tokens,
+        use_cuda_graph=use_cuda_graph,
+        mode=mode,
+        force_think=force_think,
+        chunk_size=chunk_size,
+    )
+
+    if use_flashinfer:
+        generation_kwargs.update(
+            use_flashinfer_mla=True,
+            num_heads=config.num_attention_heads,
+            head_dim_ckv=config.kv_lora_rank,
+            head_dim_kpe=config.qk_rope_head_dim,
+            q_head_dim=config.qk_rope_head_dim + config.qk_nope_head_dim,
+        )
+
+    if capture_text:
+        return prefill_and_generate_capture(
+            **generation_kwargs,
+            echo_stream=False,
+        )
+    return prefill_and_generate(**generation_kwargs)
+
+
+def _read_local_chat_content(prompt_file: str | None = None):
+    try:
+        content = input("Chat: ")
+    except EOFError:
+        return None
+
+    if content.startswith('"""'):
+        content = content[3:] + "\n"
+        while True:
+            try:
+                line = input("")
+            except EOFError:
+                return content.rstrip("\n")
+            if line.endswith('"""'):
+                line = line[:-3]
+                if line:
+                    content += line + "\n"
+                break
+            content += line + "\n"
+
+    if content == "":
+        if prompt_file is not None:
+            return open(prompt_file, "r").read()
+        return "Please write a piece of quicksort code in C++."
+
+    if os.path.isfile(content):
+        return open(content, "r").read()
+
+    return content
+
 def local_chat(
     model_path: str | None = None,
     model_config_path: str | None = None,
@@ -331,51 +427,23 @@ def local_chat(
 
     while not is_test_data:
         GLOBAL_CONFIG._config["mod"] = "infer"
-        content = input("Chat: ")
-        if content.startswith('"""'):  # prefix """
-            # multi lines input
-            content = content[3:] + "\n"
-            while True:
-                line = input("")
-                if line.endswith('"""'):
-                    # end multi lines input
-                    line = line[:-3]  # suffix """
-                    if line:
-                        content += line + "\n"
-                    break
-                else:
-                    content += line + "\n"
+        content = _read_local_chat_content(prompt_file)
+        if content is None:
+            break
 
-        if content == "":
-            if prompt_file != None:
-                content = open(prompt_file, "r").read()
-            else:
-                content = "Please write a piece of quicksort code in C++."
-        elif os.path.isfile(content):
-            content = open(content, "r").read()
-            
-        messages = [{"role": "user", "content": content}]
-        input_tensor = tokenizer.apply_chat_template(
-            messages, add_generation_prompt=True, return_tensors="pt"
+        generated = run_local_chat_prompt(
+            model,
+            tokenizer,
+            config,
+            content,
+            runtime_device=runtime_device,
+            max_new_tokens=max_new_tokens,
+            use_cuda_graph=use_cuda_graph,
+            mode=mode,
+            force_think=force_think,
+            chunk_size=chunk_size,
+            capture_text=False,
         )
-        if force_think:
-            token_thinks = torch.tensor([tokenizer.encode("<think>\\n",add_special_tokens=False)],device=input_tensor.device)
-            input_tensor = torch.cat(
-                [input_tensor, token_thinks], dim=1
-            )
-        if mode == 'long_context':
-            assert Config().long_context_config['max_seq_len'] > input_tensor.shape[1] + max_new_tokens, \
-            "please change max_seq_len in  ~/.ktransformers/config.yaml"
-
-        if system != "Windows" and (config.architectures[0] == "DeepseekV2ForCausalLM" or config.architectures[0] == "DeepseekV3ForCausalLM") and flashinfer_enabled and get_compute_capability() >= 8 and device_manager.gpu_vendor == GPUVendor.NVIDIA:
-            generated = prefill_and_generate(
-                model, tokenizer, input_tensor.to(runtime_device), max_new_tokens, use_cuda_graph, mode = mode, force_think = force_think, chunk_size = chunk_size,
-                use_flashinfer_mla = True, num_heads = config.num_attention_heads, head_dim_ckv = config.kv_lora_rank, head_dim_kpe = config.qk_rope_head_dim, q_head_dim = config.qk_rope_head_dim + config.qk_nope_head_dim
-            )
-        else:
-            generated = prefill_and_generate(
-                model, tokenizer, input_tensor.to(runtime_device), max_new_tokens, use_cuda_graph, mode = mode, force_think = force_think, chunk_size = chunk_size,
-            )
 
 
 if __name__ == "__main__":

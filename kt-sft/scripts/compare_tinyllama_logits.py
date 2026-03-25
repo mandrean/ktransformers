@@ -177,7 +177,10 @@ def main():
         elif primary["prefill_next_token_id"] != compare["prefill_next_token_id"]:
             print("[diagnosis] First-token divergence suggests a KLinearApple-specific backend issue.")
         else:
-            print("[diagnosis] Early-step parity is good; investigate generation loop or streamer next.")
+            print(
+                "[diagnosis] Early-step Apple/Torch parity is good and GGUF math looks healthy. "
+                "Investigate chat-loop or streamer polish next."
+            )
 
     if args.compare_transformers:
         baseline = _inspect_transformers_logits(args.model_path, args.prompt, args.device)

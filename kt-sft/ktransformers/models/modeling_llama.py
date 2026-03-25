@@ -247,6 +247,13 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     return q_embed, k_embed
 
 
+def _maybe_trace_attention_stage(module: nn.Module, stage: str, tensor: torch.Tensor | None):
+    callback = getattr(module, "_ktransformers_debug_attention_callback", None)
+    if callback is None or tensor is None:
+        return
+    callback(module, stage, tensor)
+
+
 class LlamaMLP(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -420,6 +427,9 @@ class LlamaAttention(nn.Module):
         value_states = value_states.view(
             bsz, q_len, self.num_key_value_heads, self.head_dim
         ).transpose(1, 2)
+        _maybe_trace_attention_stage(self, "query_states_post_proj_reshape", query_states)
+        _maybe_trace_attention_stage(self, "key_states_post_proj_reshape", key_states)
+        _maybe_trace_attention_stage(self, "value_states_post_proj_reshape", value_states)
 
         if position_embeddings is None:
             logger.warning_once(
@@ -434,6 +444,8 @@ class LlamaAttention(nn.Module):
         query_states, key_states = apply_rotary_pos_emb(
             query_states, key_states, cos, sin
         )
+        _maybe_trace_attention_stage(self, "query_states_post_rope", query_states)
+        _maybe_trace_attention_stage(self, "key_states_post_rope", key_states)
 
         if past_key_value is not None:
             # sin and cos are specific to RoPE models; cache_position needed for the static cache
@@ -441,17 +453,24 @@ class LlamaAttention(nn.Module):
             key_states, value_states = past_key_value.update(
                 key_states, value_states, self.layer_idx, cache_kwargs
             )
+        _maybe_trace_attention_stage(self, "query_states_post_cache", query_states)
+        _maybe_trace_attention_stage(self, "key_states_post_cache", key_states)
+        _maybe_trace_attention_stage(self, "value_states_post_cache", value_states)
 
         key_states = repeat_kv(key_states, self.num_key_value_groups)
         value_states = repeat_kv(value_states, self.num_key_value_groups)
+        _maybe_trace_attention_stage(self, "key_states_post_repeat_kv", key_states)
+        _maybe_trace_attention_stage(self, "value_states_post_repeat_kv", value_states)
 
         attn_weights = torch.matmul(
             query_states, key_states.transpose(2, 3)
         ) / math.sqrt(self.head_dim)
+        _maybe_trace_attention_stage(self, "attention_scores_pre_mask", attn_weights)
 
         if attention_mask is not None:  # no matter the length, we just slice it
             causal_mask = attention_mask[:, :, :, : key_states.shape[-2]]
             attn_weights = attn_weights + causal_mask
+        _maybe_trace_attention_stage(self, "attention_scores_post_mask", attn_weights)
 
         # upcast attention to fp32
         attn_weights = nn.functional.softmax(
@@ -460,7 +479,9 @@ class LlamaAttention(nn.Module):
         attn_weights = nn.functional.dropout(
             attn_weights, p=self.attention_dropout, training=self.training
         )
+        _maybe_trace_attention_stage(self, "attention_probs", attn_weights)
         attn_output = torch.matmul(attn_weights, value_states)
+        _maybe_trace_attention_stage(self, "attention_output_post_matmul", attn_output)
 
         if attn_output.size() != (bsz, self.num_heads, q_len, self.head_dim):
             raise ValueError(
@@ -471,6 +492,7 @@ class LlamaAttention(nn.Module):
         attn_output = attn_output.transpose(1, 2).contiguous()
 
         attn_output = attn_output.reshape(bsz, q_len, -1)
+        _maybe_trace_attention_stage(self, "attention_output_pre_o_proj", attn_output)
 
         if self.config.pretraining_tp > 1:
             attn_output = attn_output.split(

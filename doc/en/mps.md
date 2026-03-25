@@ -17,6 +17,7 @@ This support is still **Experimental**. It is intended to make Apple-native loca
 ## What Works Today
 
 - `local_chat` on Apple Silicon with `device="auto"` or `device="mps"`
+- a validated TinyLlama GGUF smoke path on MPS using `TinyLlama-smoke.yaml`
 - MPS optimize rules for:
   - `DeepseekV2ForCausalLM`
   - `DeepseekV3ForCausalLM`
@@ -25,15 +26,16 @@ This support is still **Experimental**. It is intended to make Apple-native loca
   - `MixtralForCausalLM`
 - Apple-native embedding lookup on MPS
 - Apple-safe FP8 safetensor fallback paths
-- Optional `apple-mlx` extra for Apple-specific acceleration work
+- correct rotary runtime-buffer materialization after GGUF/meta injection, so the Apple GGUF path no longer leaves RoPE state on `meta`
+- optional `apple-mlx` extra for Apple-specific acceleration work
 
 ## Known Limitations
 
 - Apple support is **Experimental**
 - CUDA-only features such as CUDA graphs, Marlin, and FlashInfer are not available on MPS
 - `balance_serve` on Apple is still experimental compared with the standard `ktransformers` backend
-- For **fine-tuning on a Mac**, the practical path today is still plain **LLaMA-Factory on MPS** rather than `USE_KT=1`
-- Small GGUF smoke tests work best first; larger models depend heavily on unified memory size and quantization choice
+- for **fine-tuning on a Mac**, the practical path today is still plain **LLaMA-Factory on MPS** rather than `USE_KT=1`
+- TinyLlama is the recommended first validation target; larger models still depend heavily on unified memory size, GGUF choice, and overall quantization footprint
 
 ## Installation Guide
 
@@ -150,11 +152,90 @@ local_chat(
     cpu_infer=1,
     max_new_tokens=64,
     use_cuda_graph=False,
+    deterministic_smoke=True,
+    seed=0,
 )
 '
 ```
 
-You should see weights load to `mps`, then get a `Chat:` prompt.
+You should see weights load to `mps`, then get a `Chat:` prompt. Deterministic smoke mode is recommended for Apple validation because it keeps the first response repeatable while you are checking the MPS path.
+
+### 3. Run a One-Shot Piped Smoke Test
+
+For quick verification, use a single prompt over stdin:
+
+```bash
+cd /path/to/ktransformers
+
+printf 'hello\n' | PYTHONPATH=kt-sft python -c '
+from ktransformers.local_chat import local_chat
+
+local_chat(
+    model_path="./models/TinyLlama",
+    model_config_path="./models/TinyLlama",
+    gguf_path="./models/TinyLlama-GGUF",
+    optimize_config_path="./kt-sft/ktransformers/optimize/optimize_rules/mps/TinyLlama-smoke.yaml",
+    device="mps",
+    cpu_infer=1,
+    max_new_tokens=16,
+    use_cuda_graph=False,
+    deterministic_smoke=True,
+    seed=0,
+)
+'
+```
+
+This one-shot path now exits cleanly after the prompt instead of raising `EOFError`.
+
+## Verifying the Apple GGUF Path
+
+If you want to confirm the Apple path is healthy beyond visible text output, use the TinyLlama debug utilities.
+
+### 1. Check for Finite Prefill and Decode Logits
+
+```bash
+cd /path/to/ktransformers
+
+python kt-sft/scripts/compare_tinyllama_logits.py \
+  --model-path ./models/TinyLlama \
+  --model-config-path ./models/TinyLlama \
+  --gguf-path ./models/TinyLlama-GGUF \
+  --prompt hello \
+  --device mps \
+  --optimize-config-path ./kt-sft/ktransformers/optimize/optimize_rules/mps/TinyLlama-smoke.yaml \
+  --compare-rule-path ./kt-sft/ktransformers/optimize/optimize_rules/mps/TinyLlama-smoke-torch.yaml \
+  --compare-transformers
+```
+
+Healthy output should show:
+
+- `prefill finite: True`
+- `decode finite: True`
+- `first_token_equal=True`
+
+### 2. Check That RoPE and Prefill Stay Finite
+
+```bash
+cd /path/to/ktransformers
+
+python kt-sft/scripts/trace_tinyllama_prefill.py \
+  --model-path ./models/TinyLlama \
+  --model-config-path ./models/TinyLlama \
+  --gguf-path ./models/TinyLlama-GGUF \
+  --prompt hello \
+  --device mps \
+  --optimize-config-path ./kt-sft/ktransformers/optimize/optimize_rules/mps/TinyLlama-smoke.yaml \
+  --compare-rule-path ./kt-sft/ktransformers/optimize/optimize_rules/mps/TinyLlama-smoke-torch.yaml \
+  --compare-transformers
+```
+
+Healthy output should show:
+
+- `first non-finite module: none`
+- `first non-finite attention stage: none`
+- finite `query_states_post_rope`
+
+If these checks pass and the smoke reply is sane text instead of `<unk>` garbage, the current Apple GGUF path is in a good state.
 
 ## Running DeepSeek-V2-Lite on Apple
 
@@ -196,7 +277,7 @@ local_chat(
 '
 ```
 
-On Apple Silicon, `device="auto"` resolves to `mps` when MPS is available.
+On Apple Silicon, `device="auto"` resolves to `mps` when MPS is available. TinyLlama is still the recommended first check before trying this larger GGUF path.
 
 ## Recommended Settings on Apple
 
@@ -205,6 +286,7 @@ On Apple Silicon, `device="auto"` resolves to `mps` when MPS is available.
 - Keep `cpu_infer` conservative; a good first guess is **performance cores minus 2**
 - Prefer **FP16** runtime behavior on MPS
 - Use a dedicated environment for KTransformers rather than mixing it with a separate LLaMA-Factory environment
+- Use `deterministic_smoke=True` when validating the Apple path, even if you later switch back to normal interactive behavior
 
 ## Troubleshooting
 
@@ -238,6 +320,14 @@ KTransformers needs:
 - a GGUF directory containing weights for the **same model family**
 
 Do not point `model_path` and `gguf_path` at unrelated models.
+
+### 5. The model responds with broken text or `<unk>` tokens
+
+Start with the TinyLlama deterministic smoke path in this guide before debugging a larger model. If TinyLlama is broken:
+
+- run `compare_tinyllama_logits.py` and confirm prefill/decode are finite
+- run `trace_tinyllama_prefill.py` and confirm there is no non-finite attention stage
+- make sure you are using the MPS TinyLlama smoke rule from this guide
 
 ## Fine-Tuning on Apple
 

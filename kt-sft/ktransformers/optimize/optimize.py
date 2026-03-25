@@ -43,14 +43,169 @@ def inject(module, local_optimization_dict, model_config:AutoConfig ,gguf_loader
 
 def del_meta(module:nn.Module):
     #print("default loading weights", prefix)
-    persistent_buffers = {k: v for k, v in module._buffers.items() if k not in module._non_persistent_buffers_set}
-    local_name_params = itertools.chain(module._parameters.items(), persistent_buffers.items())
+    local_name_params = itertools.chain(module._parameters.items(), module._buffers.items())
     local_state = {k: v for k, v in local_name_params if v is not None}
     for name, param in local_state.items():
         if param.device == "meta" or param.device == torch.device("meta"):
             module.__delattr__(name)
     for name, child in module._modules.items():
         del_meta(child)
+
+
+def _resolve_runtime_buffer_device(module_name: str, gguf_loader: GGUFLoader, default_device: str):
+    tensor_device_map = getattr(gguf_loader, "tensor_device_map", {})
+    current = module_name
+    while True:
+        if current in tensor_device_map:
+            device_meta = tensor_device_map[current]
+            device = device_meta.get("generate_device") or device_meta.get("prefill_device")
+            if device is not None:
+                return device
+        if not current or "." not in current:
+            break
+        current = current.rsplit(".", 1)[0]
+    return default_device
+
+
+def _copy_rotary_runtime_state(dst: nn.Module, src: nn.Module):
+    for name, buffer in src._buffers.items():
+        persistent = name not in src._non_persistent_buffers_set
+        dst.register_buffer(name, buffer, persistent=persistent)
+
+    for attr in (
+        "attention_scaling",
+        "original_inv_freq",
+        "max_seq_len_cached",
+        "original_max_seq_len",
+        "rope_type",
+        "rope_kwargs",
+        "rope_init_fn",
+        "_mscale",
+    ):
+        if hasattr(src, attr):
+            setattr(dst, attr, getattr(src, attr))
+
+
+def _rebuild_rotary_module(module: nn.Module, device: str):
+    from ktransformers.models.modeling_deepseek import (
+        DeepseekV2RotaryEmbedding,
+        DeepseekV2YarnRotaryEmbedding,
+    )
+    from ktransformers.models.modeling_deepseek_v3 import (
+        DeepseekV3RotaryEmbedding,
+        DeepseekV3LinearScalingRotaryEmbedding,
+        DeepseekV3DynamicNTKScalingRotaryEmbedding,
+        DeepseekV3YarnRotaryEmbedding,
+    )
+    from ktransformers.models.modeling_llama import LlamaRotaryEmbedding
+    from ktransformers.models.modeling_mixtral import MixtralRotaryEmbedding
+    from ktransformers.models.modeling_qwen2_moe import Qwen2MoeRotaryEmbedding
+    from ktransformers.models.modeling_qwen3_moe import Qwen3MoeRotaryEmbedding
+
+    if isinstance(module, LlamaRotaryEmbedding):
+        rebuilt = LlamaRotaryEmbedding(config=module.config, device=device)
+    elif isinstance(module, Qwen3MoeRotaryEmbedding):
+        rebuilt = Qwen3MoeRotaryEmbedding(module.config, device=device)
+    elif isinstance(module, Qwen2MoeRotaryEmbedding):
+        rebuilt = Qwen2MoeRotaryEmbedding(
+            module.dim,
+            max_position_embeddings=module.max_position_embeddings,
+            base=module.base,
+            device=device,
+            scaling_factor=module.scaling_factor,
+        )
+    elif isinstance(module, MixtralRotaryEmbedding):
+        rebuilt = MixtralRotaryEmbedding(
+            module.dim,
+            max_position_embeddings=module.max_position_embeddings,
+            base=module.base,
+            device=device,
+        )
+    elif isinstance(module, DeepseekV2YarnRotaryEmbedding):
+        rebuilt = DeepseekV2YarnRotaryEmbedding(
+            module.dim,
+            max_position_embeddings=module.max_position_embeddings,
+            base=module.base,
+            device=device,
+            scaling_factor=module.scaling_factor,
+            original_max_position_embeddings=module.original_max_position_embeddings,
+            beta_fast=module.beta_fast,
+            beta_slow=module.beta_slow,
+            mscale=module.mscale,
+            mscale_all_dim=module.mscale_all_dim,
+        )
+    elif isinstance(module, DeepseekV2RotaryEmbedding):
+        rebuilt = DeepseekV2RotaryEmbedding(
+            module.dim,
+            max_position_embeddings=module.max_position_embeddings,
+            base=module.base,
+            device=device,
+            scaling_factor=module.scaling_factor,
+        )
+    elif isinstance(module, DeepseekV3YarnRotaryEmbedding):
+        rebuilt = DeepseekV3YarnRotaryEmbedding(
+            module.dim,
+            max_position_embeddings=module.max_position_embeddings,
+            base=module.base,
+            device=device,
+            scaling_factor=module.scaling_factor,
+            original_max_position_embeddings=module.original_max_position_embeddings,
+            beta_fast=module.beta_fast,
+            beta_slow=module.beta_slow,
+            mscale=module.mscale,
+            mscale_all_dim=module.mscale_all_dim,
+        )
+    elif isinstance(module, DeepseekV3DynamicNTKScalingRotaryEmbedding):
+        rebuilt = DeepseekV3DynamicNTKScalingRotaryEmbedding(
+            module.dim,
+            max_position_embeddings=module.max_position_embeddings,
+            base=module.base,
+            device=device,
+            scaling_factor=module.scaling_factor,
+        )
+    elif isinstance(module, DeepseekV3LinearScalingRotaryEmbedding):
+        rebuilt = DeepseekV3LinearScalingRotaryEmbedding(
+            module.dim,
+            max_position_embeddings=module.max_position_embeddings,
+            base=module.base,
+            device=device,
+            scaling_factor=module.scaling_factor,
+        )
+    elif isinstance(module, DeepseekV3RotaryEmbedding):
+        rebuilt = DeepseekV3RotaryEmbedding(
+            module.dim,
+            max_position_embeddings=module.max_position_embeddings,
+            base=module.base,
+            device=device,
+        )
+    else:
+        return False
+
+    _copy_rotary_runtime_state(module, rebuilt)
+    return True
+
+
+def materialize_meta_runtime_buffers(module: nn.Module, gguf_loader: GGUFLoader, default_device: str = "cuda"):
+    for module_name, child in module.named_modules():
+        if not child._buffers:
+            continue
+        has_meta_buffer = any(
+            buffer is not None and getattr(buffer, "is_meta", False)
+            for buffer in child._buffers.values()
+        )
+        if not has_meta_buffer:
+            continue
+
+        target_device = _resolve_runtime_buffer_device(module_name, gguf_loader, default_device)
+        rebuilt = _rebuild_rotary_module(child, target_device)
+        if rebuilt:
+            continue
+
+        for buffer_name, buffer in list(child._buffers.items()):
+            if buffer is not None and getattr(buffer, "is_meta", False):
+                raise RuntimeError(
+                    f"Unhandled meta runtime buffer {module_name}.{buffer_name} on device {target_device}"
+                )
 
 def gen_optimize_config(module: nn.Module, out_data: Mapping, rule_list: List, prefix: str="", default_device: str = "cuda"):
     module_name = prefix[:-1]
@@ -129,6 +284,7 @@ def optimize_and_load_gguf(module: nn.Module, rule_file: str, gguf_path: str, mo
     # pre load lm_head because its big inter result
     load_weights(module.lm_head, weights_loader, "lm_head.", device=default_device)
     load_weights(module, weights_loader, device=default_device)
+    materialize_meta_runtime_buffers(module, weights_loader, default_device=default_device)
     module.gguf_loader = weights_loader
     del_meta(module)
     if torch.cuda.is_available():

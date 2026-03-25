@@ -122,7 +122,6 @@ def configure_deterministic_smoke_generation(model, deterministic_smoke: bool = 
     generation_config.do_sample = False
     generation_config.temperature = 1.0
     generation_config.top_p = 1.0
-    generation_config.top_k = 0
     return generation_config
 
 
