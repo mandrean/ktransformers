@@ -11,6 +11,11 @@ current_file_path = os.path.abspath(__file__)
 import pickle
 import argparse
 from ktransformers.server.balance_serve.settings import sched_ext, create_sched_settings, create_sched_settings_qwen2moe, create_sched_settings_qwen3moe
+from ktransformers.server.balance_serve.scheduler_process import (
+    load_bootstrap_request,
+    maybe_enforce_native_sched_ext,
+    maybe_write_sched_ext_import_report,
+)
 
 
 
@@ -66,6 +71,11 @@ class SchedulerServer:
                     response = {'status': 'ok'}
                     worker.send(pickle.dumps(response))
 
+                elif method == 'stop_scheduler':
+                    self.sched.stop()
+                    response = {'status': 'ok'}
+                    worker.send(pickle.dumps(response))
+
                 elif method == 'update_last_batch':
                     updates = params.get('updates')
 
@@ -90,6 +100,17 @@ class SchedulerServer:
                     worker.send(pickle.dumps(response))
                     # response['inference_context'].k_cache[0][0, 0, 0, 0, 0] = 1 
                     # print("k_cache update")
+
+                elif method == 'debug_fill_inference_context':
+                    inference_context = self.sched.get_inference_context()
+                    k_fill = params.get('k_fill', 0)
+                    v_fill = params.get('v_fill', 0)
+                    for tensor in inference_context.k_cache:
+                        tensor.fill_(k_fill)
+                    for tensor in inference_context.v_cache:
+                        tensor.fill_(v_fill)
+                    response = {'status': 'ok'}
+                    worker.send(pickle.dumps(response))
 
                 else:
                     response = {'status': 'error', 'message': 'Unknown method'}
@@ -121,6 +142,8 @@ class SchedulerServer:
         self.context.term()
 
 def start_server(settings, main_args):
+    maybe_enforce_native_sched_ext()
+    maybe_write_sched_ext_import_report()
     server = SchedulerServer(settings, main_args)
     server.start_rpc_service()
 
@@ -184,14 +207,28 @@ class SchedulerClient:
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=str, required=True)
+    parser.add_argument("--config", type=str)
+    parser.add_argument("--bootstrap-config", type=str)
     args = parser.parse_args()
-    with open(args.config, "rb") as f:
-        main_args = pickle.load(f)
-    if main_args.architectures == "Qwen2MoeForCausalLM": 
-        settings = create_sched_settings_qwen2moe(main_args)
-    elif main_args.architectures == "Qwen3MoeForCausalLM":
-        settings = create_sched_settings_qwen3moe(main_args)
+
+    if args.bootstrap_config:
+        settings, main_args = load_bootstrap_request(args.bootstrap_config)
+        if settings is None:
+            if main_args.architectures == "Qwen2MoeForCausalLM":
+                settings = create_sched_settings_qwen2moe(main_args)
+            elif main_args.architectures == "Qwen3MoeForCausalLM":
+                settings = create_sched_settings_qwen3moe(main_args)
+            else:
+                settings = create_sched_settings(main_args)
     else:
-        settings = create_sched_settings(main_args)
+        if not args.config:
+            parser.error("one of --config or --bootstrap-config is required")
+        with open(args.config, "rb") as f:
+            main_args = pickle.load(f)
+        if main_args.architectures == "Qwen2MoeForCausalLM":
+            settings = create_sched_settings_qwen2moe(main_args)
+        elif main_args.architectures == "Qwen3MoeForCausalLM":
+            settings = create_sched_settings_qwen3moe(main_args)
+        else:
+            settings = create_sched_settings(main_args)
     start_server(settings, main_args)

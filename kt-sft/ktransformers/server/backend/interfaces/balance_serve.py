@@ -30,6 +30,7 @@ from ktransformers.server.balance_serve.inference.sampling.sampler import Sample
 from ktransformers.server.balance_serve.inference.query_manager import QueryManager
 from ktransformers.server.balance_serve.inference.forward_batch import ForwardBatchInput, ForwardBatchOutput
 from ktransformers.server.balance_serve.sched_rpc import SchedulerClient
+from ktransformers.server.balance_serve.scheduler_process import launch_scheduler_process
 from ktransformers.server.balance_serve.settings import sched_ext
 from torch.multiprocessing import Queue
 import torch.multiprocessing as mp
@@ -317,21 +318,17 @@ class BalanceServeInterface(BackendInterfaceBase):
         p.start()
         processes.append(p)
         kvcache_event.wait()
-
-
-        with tempfile.NamedTemporaryFile(delete=False) as temp_file:
-            pickle.dump(args, temp_file)
-            temp_file_path = temp_file.name
-        current_file = __file__
-        target_file = os.path.join(os.path.dirname(current_file), "..", "..", "balance_serve", "sched_rpc.py")
-        target_file = os.path.normpath(target_file)
         log_path = os.path.join(args.log_dir, "rpc.log")
-        log = open(log_path, "a") 
-        sched_process = subprocess.Popen(
-            ["python3", target_file, "--config", temp_file_path], 
-            stdout=log, 
-            stderr=log
+        require_native_sched_ext = (
+            self.device == "mps"
+            and os.environ.get("KTRANSFORMERS_EXPECT_NATIVE_SCHED_EXT") == "1"
         )
+        sched_process_handle = launch_scheduler_process(
+            main_args=args,
+            log_path=log_path,
+            require_native_extension=require_native_sched_ext,
+        )
+        sched_process = sched_process_handle.process
         print("sched_rpc started with PID:", sched_process.pid)
 
         def signal_handler(signum, frame):
@@ -348,10 +345,9 @@ class BalanceServeInterface(BackendInterfaceBase):
                     p.terminate()
                     p.join()
 
-            if sched_process and sched_process.poll() is None:
+            if sched_process_handle:
                 print(f"Terminating sched_process {sched_process.pid}")
-                sched_process.terminate()
-                sched_process.wait()
+                sched_process_handle.terminate()
         signal.signal(signal.SIGINT, signal_handler)   
         signal.signal(signal.SIGTERM, signal_handler)
 

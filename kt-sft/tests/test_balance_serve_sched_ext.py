@@ -6,7 +6,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-import textwrap
+from types import SimpleNamespace
 import time
 
 import pytest
@@ -15,6 +15,10 @@ import zmq
 
 import sched_ext
 from ktransformers.server.balance_serve.inference.model_runner import ModelRunner
+from ktransformers.server.balance_serve.scheduler_process import (
+    NATIVE_SCHED_EXT_SUFFIXES,
+    launch_scheduler_process,
+)
 
 
 def _test_backend() -> str:
@@ -33,51 +37,89 @@ def _free_tcp_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _start_native_sched_rpc_server(port: int, cache_root: Path) -> subprocess.Popen[str]:
-    server_code = textwrap.dedent(
-        f"""
-        import argparse
-        import sched_ext
-        from ktransformers.server.balance_serve.sched_rpc import start_server
+def _close_client(client) -> None:
+    client.socket.close()
+    client.context.term()
 
-        settings = sched_ext.Settings()
-        settings.model_name = "test-model"
-        settings.quant_type = "BF16"
-        settings.page_size = 4
-        settings.gpu_device_id = [0]
-        settings.gpu_memory_size = 1_000_000
-        settings.memory_utilization_percentage = 1.0
-        settings.max_batch_size = 4
-        settings.recommended_chunk_prefill_token_count = 2
-        settings.k_cache_on = True
-        settings.v_cache_on = True
-        settings.accelerator_backend = "mps"
-        settings.kvc2_root_path = {str(cache_root)!r}
-        settings.model_settings.layer_count = 2
-        settings.model_settings.num_k_heads = 2
-        settings.model_settings.k_head_dim = 4
-        settings.model_settings.bytes_per_kv_cache_element = 2
-        settings.total_kvcache_pages = 2
-        settings.auto_derive()
 
-        start_server(settings, argparse.Namespace(sched_port={port}))
-        """
+def _configure_client_timeouts(client) -> None:
+    client.socket.setsockopt(zmq.RCVTIMEO, 2_000)
+    client.socket.setsockopt(zmq.SNDTIMEO, 2_000)
+    client.socket.setsockopt(zmq.LINGER, 0)
+
+
+def _wait_for_scheduler_client(port: int, timeout: float = 5.0):
+    from ktransformers.server.balance_serve.sched_rpc import SchedulerClient
+
+    deadline = time.time() + timeout
+    last_error = None
+    while time.time() < deadline:
+        client = SchedulerClient(port)
+        _configure_client_timeouts(client)
+        try:
+            client.get_inference_context_raw()
+            return client
+        except Exception as exc:  # pragma: no cover - timing-dependent
+            last_error = exc
+            _close_client(client)
+            time.sleep(0.1)
+    raise AssertionError(f"scheduler RPC server did not become ready: {last_error}")
+
+
+def _wait_for_import_report(handle, timeout: float = 5.0) -> str:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        report = handle.read_import_report()
+        if report:
+            return report
+        time.sleep(0.1)
+    raise AssertionError("scheduler subprocess did not write a sched_ext import report")
+
+
+def _launch_scheduler_server(
+    tmp_path,
+    *,
+    load_from_disk: bool = False,
+    save_to_disk: bool = False,
+    require_native_extension: bool = False,
+    total_kvcache_pages: int = 2,
+):
+    settings = _make_settings(
+        tmp_path,
+        load_from_disk=load_from_disk,
+        save_to_disk=save_to_disk,
+        total_kvcache_pages=total_kvcache_pages,
     )
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(_kt_sft_root())] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    port = _free_tcp_port()
+    handle = launch_scheduler_process(
+        settings=settings,
+        sched_port=port,
+        require_native_extension=require_native_extension,
     )
-    env["PYTHONUNBUFFERED"] = "1"
-    return subprocess.Popen(
-        [sys.executable, "-c", server_code],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    client = _wait_for_scheduler_client(port)
+    return SimpleNamespace(handle=handle, client=client, port=port)
 
 
-def _make_settings(tmp_path, backend: str | None = None, *, load_from_disk: bool = False, save_to_disk: bool = False):
+def _make_query(
+    tokens: tuple[int, ...] = (11, 12, 13),
+    *,
+    estimated_length: int = 6,
+) -> sched_ext.QueryAdd:
+    query = sched_ext.QueryAdd()
+    query.query_token = list(tokens)
+    query.query_length = len(tokens)
+    query.estimated_length = estimated_length
+    return query
+
+
+def _make_settings(
+    tmp_path,
+    backend: str | None = None,
+    *,
+    load_from_disk: bool = False,
+    save_to_disk: bool = False,
+    total_kvcache_pages: int = 2,
+):
     backend = backend or _test_backend()
     settings = sched_ext.Settings()
     settings.model_name = "test-model"
@@ -99,7 +141,7 @@ def _make_settings(tmp_path, backend: str | None = None, *, load_from_disk: bool
     settings.model_settings.num_k_heads = 2
     settings.model_settings.k_head_dim = 4
     settings.model_settings.bytes_per_kv_cache_element = 2
-    settings.total_kvcache_pages = 2
+    settings.total_kvcache_pages = total_kvcache_pages
     return settings
 
 
@@ -217,31 +259,21 @@ def test_sched_ext_native_extension_when_expected():
 
 
 def test_sched_rpc_roundtrip_uses_native_apple_sched_ext(tmp_path):
-    if Path(sched_ext.__file__).suffix not in {".so", ".pyd"}:
+    if Path(sched_ext.__file__).suffix not in NATIVE_SCHED_EXT_SUFFIXES:
         pytest.skip("sched_ext python fallback is active in this environment")
     if _test_backend() != "mps":
         pytest.skip("Apple-native sched_ext roundtrip only runs on MPS")
 
-    port = _free_tcp_port()
-    server = _start_native_sched_rpc_server(port, tmp_path)
+    server = _launch_scheduler_server(tmp_path, require_native_extension=True)
     try:
-        time.sleep(1)
-        from ktransformers.server.balance_serve.sched_rpc import SchedulerClient
+        child_sched_ext_path = Path(_wait_for_import_report(server.handle))
+        assert child_sched_ext_path.suffix in NATIVE_SCHED_EXT_SUFFIXES
+        assert Path(server.handle.argv[0]).resolve() == Path(sys.executable).resolve()
 
-        client = SchedulerClient(port)
-        client.socket.setsockopt(zmq.RCVTIMEO, 2_000)
-        client.socket.setsockopt(zmq.SNDTIMEO, 2_000)
-        client.socket.setsockopt(zmq.LINGER, 0)
-
-        query = sched_ext.QueryAdd()
-        query.query_token = [11, 12, 13]
-        query.query_length = 3
-        query.estimated_length = 6
-
-        query_id = client.add_query(query)
-        batch = client.update_last_batch([])
-        raw_context = client.get_inference_context_raw()
-        rebuilt_context = client.rebuild_inferece_context(raw_context)
+        query_id = server.client.add_query(_make_query())
+        batch = server.client.update_last_batch([])
+        raw_context = server.client.get_inference_context_raw()
+        rebuilt_context = server.client.rebuild_inferece_context(raw_context)
 
         assert batch.query_ids == [query_id]
         assert batch.prefill_mini_batches == [(query_id, 0, 2)]
@@ -252,5 +284,73 @@ def test_sched_rpc_roundtrip_uses_native_apple_sched_ext(tmp_path):
         assert rebuilt_context.v_cache[0].device.type == "mps"
         assert tuple(rebuilt_context.k_cache[0].shape) == (2, 2, 4, 2, 4)
     finally:
-        server.kill()
-        server.wait()
+        _close_client(server.client)
+        server.handle.terminate()
+
+
+def test_sched_rpc_cancel_query_handles_multiple_queued_queries(tmp_path):
+    if Path(sched_ext.__file__).suffix not in NATIVE_SCHED_EXT_SUFFIXES:
+        pytest.skip("sched_ext python fallback is active in this environment")
+    if _test_backend() != "mps":
+        pytest.skip("Apple-native sched_ext cancellation only runs on MPS")
+
+    server = _launch_scheduler_server(
+        tmp_path,
+        require_native_extension=True,
+        total_kvcache_pages=4,
+    )
+    try:
+        query_id = server.client.add_query(_make_query((11, 12, 13), estimated_length=6))
+        cancelled_query_id = server.client.add_query(
+            _make_query((21, 22, 23), estimated_length=7)
+        )
+        server.client.cancel_query(cancelled_query_id)
+
+        batch = server.client.update_last_batch([])
+
+        assert batch.query_ids == [query_id]
+        assert batch.prefill_mini_batches == [(query_id, 0, 2)]
+        assert cancelled_query_id not in batch.query_ids
+    finally:
+        _close_client(server.client)
+        server.handle.terminate()
+
+
+def test_sched_rpc_persists_kvcache_payloads_across_process_restart(tmp_path):
+    if Path(sched_ext.__file__).suffix not in NATIVE_SCHED_EXT_SUFFIXES:
+        pytest.skip("sched_ext python fallback is active in this environment")
+    if _test_backend() != "mps":
+        pytest.skip("Apple-native sched_ext restart only runs on MPS")
+
+    writer = _launch_scheduler_server(
+        tmp_path,
+        save_to_disk=True,
+        require_native_extension=True,
+    )
+    try:
+        writer.client.send_request(
+            "debug_fill_inference_context",
+            {"k_fill": 1, "v_fill": 2},
+        )
+        writer.client.send_request("stop_scheduler")
+    finally:
+        _close_client(writer.client)
+        writer.handle.terminate()
+
+    reader = _launch_scheduler_server(
+        tmp_path,
+        load_from_disk=True,
+        require_native_extension=True,
+    )
+    try:
+        child_sched_ext_path = Path(_wait_for_import_report(reader.handle))
+        assert child_sched_ext_path.suffix in NATIVE_SCHED_EXT_SUFFIXES
+
+        rebuilt_context = reader.client.rebuild_inferece_context(
+            reader.client.get_inference_context_raw()
+        )
+        assert torch.all(rebuilt_context.k_cache[0].cpu() == 1)
+        assert torch.all(rebuilt_context.v_cache[0].cpu() == 2)
+    finally:
+        _close_client(reader.client)
+        reader.handle.terminate()
