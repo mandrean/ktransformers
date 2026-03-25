@@ -184,8 +184,15 @@ def test_kexperts_apple_matches_kexperts_mps_on_mps():
 
 def test_mps_optimize_rules_use_apple_backends():
     rule_dir = Path("kt-sft/ktransformers/optimize/optimize_rules/mps")
+    no_expert_rules = {
+        "Internlm2_5-7b-Chat-1m.yaml",
+        "TinyLlama-smoke.yaml",
+    }
     for rule_file in sorted(rule_dir.glob("*.yaml")):
         content = rule_file.read_text()
+        if rule_file.name.endswith("-torch.yaml"):
+            assert "KLinearTorch" in content
+            continue
         assert "KLinearApple" in content
-        if rule_file.name != "Internlm2_5-7b-Chat-1m.yaml":
+        if rule_file.name not in no_expert_rules:
             assert "KExpertsApple" in content

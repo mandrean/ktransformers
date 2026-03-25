@@ -1364,8 +1364,9 @@ class KExpertsApple(KExpertsMPS):
             expert_outputs[start_idx:end_idx] = F.linear(hidden, self.down[expert_idx, ...])
             start_idx = end_idx
 
-        unsorted_outputs = torch.empty_like(expert_outputs)
-        unsorted_outputs.index_copy_(0, sorted_order, expert_outputs)
+        inverse_order = torch.empty_like(sorted_order)
+        inverse_order[sorted_order] = torch.arange(sorted_order.numel(), device=self.device)
+        unsorted_outputs = expert_outputs.index_select(0, inverse_order)
         final_hidden_states = (
             unsorted_outputs.view(token_count, top_k, hidden_dim)
             .mul_(routing_weights.unsqueeze(dim=-1))
